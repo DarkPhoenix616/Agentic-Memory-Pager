@@ -434,3 +434,17 @@ def test_without_tree_sitter_other_languages_fall_back_to_the_line_scan(monkeypa
     monkeypatch.setattr(ts_parser, "available", lambda grammar: False)
     schema = compact_code(JAVA, file_path="Cart.java")
     assert schema.language == "java" and "line scan" in schema.summary
+
+
+def test_a_call_to_a_non_ascii_name_is_left_out_of_the_code_graph():
+    """`café` is a valid Python name but not a valid CodeSymbol.calls entry. It used to be
+    stored and then failed validation when the memory was read back, which broke the session."""
+    from harness.guardrails import UnifiedMemory
+    schema = compact_code("from shop import café, total\n\ndef pay(cart):\n    return café(total(cart))\n",
+                          file_path="shop/pay.py")
+    assert schema.symbols[0].calls == ["total"]
+    memory = UnifiedMemory(session_id="s", memory_type="code", compaction_source="ast", code_payload=schema,
+                           raw_token_count=20)
+    assert UnifiedMemory.model_validate_json(memory.model_dump_json()).code_payload.symbols[0].calls == ["total"]
+    js = compact_code("import { café } from './x';\nfunction pay() { return café(); }\n", file_path="pay.js")
+    assert [s.calls for s in js.symbols] == [[]]

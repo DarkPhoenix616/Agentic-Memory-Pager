@@ -181,7 +181,11 @@ def _authorize(session_id: str, session_key: str, action: str, ctx: Optional[Con
 
 
 def _open_row(chroma_id: str, meta: Optional[dict], session_key: str) -> Optional[UnifiedMemory]:
-    """Decrypt one row of the caller's session; None if it cannot be read."""
+    """Decrypt one row of the caller's session; None if it cannot be read.
+
+    A row whose content no longer passes UnifiedMemory's validation is skipped
+    too. Raising here would make every search, page-in and listing of the
+    session fail because of one bad row."""
     if not meta or not meta.get("encrypted"):
         return None
     try:
@@ -189,7 +193,11 @@ def _open_row(chroma_id: str, meta: Optional[dict], session_key: str) -> Optiona
     except (SessionKeyError, KeyError, ValueError) as exc:
         logger.warning("[Vault] Memory %s could not be decrypted (%s); skipped.", chroma_id, exc)
         return None
-    return _to_memory(chroma_id, envelope)
+    try:
+        return _to_memory(chroma_id, envelope)
+    except ValueError as exc:                    # bad JSON, or a field the schema rejects
+        logger.warning("[Vault] Memory %s is not a valid memory (%s); skipped.", chroma_id, str(exc)[:200])
+        return None
 
 
 def _session_memories(session_id: str, session_key: str) -> List[UnifiedMemory]:
@@ -321,6 +329,10 @@ def store_memory(memory: UnifiedMemory, session_key: str = "", ctx: Optional[Con
     silently believing the newer one (fact poisoning, OWASP LLM04/LLM09).
     """
     check = _authorize(memory.session_id, session_key, "store_memory", ctx)
+    # Over MCP the memory was validated on arrival. An in-process caller passes an object that may
+    # have been changed after it was built, so it is validated here as well: a memory that would
+    # not load again is refused, and Layer 1 screening is applied to whatever was changed.
+    memory = UnifiedMemory.model_validate(memory.model_dump())
     arrived_verified = verify_memory(memory)
     if memory.signature and not arrived_verified and os.environ.get(SIGNING_KEY_ENV):
         logger.warning("[store_memory] Memory %s arrived with a signature that does not verify; "

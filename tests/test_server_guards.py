@@ -177,6 +177,38 @@ def test_run_memory_code_does_not_load_high_risk_memories(server):
     assert result.ok and result.memories_loaded == 1 and "Ignore" not in result.output
 
 
+def test_a_memory_that_would_not_load_again_is_refused(server):
+    from harness.guardrails import CodeMemorySchema, CodeSymbol
+    symbol = CodeSymbol(name="pay", type="function", signature="def pay():", start_line=1)
+    symbol.calls = ["café"]                               # changed after it was built: never validated
+    memory = UnifiedMemory(session_id="guard-invalid", memory_type="code", compaction_source="ast", raw_token_count=5,
+                           code_payload=CodeMemorySchema(file_path="pay.py", language="python", symbols=[symbol],
+                                                         original_token_count=5))
+    with pytest.raises(ValueError):
+        store(server, memory)
+    assert server.collection.get(where={"session_id": "guard-invalid"})["ids"] == []
+
+
+def test_one_unreadable_row_does_not_break_the_session(server):
+    """A row whose content fails validation is skipped; the session's other memories still come back."""
+    from server import session_crypto
+    sid, key = "guard-badrow", session_key("guard-badrow")
+    good = store(server, text_memory(sid, "The deploy freeze starts at 17:30 on Fridays."))
+    bad = json.loads(text_memory(sid, "A second note about the deploy freeze.").model_dump_json())
+    bad["text_payload"]["factual_summary"] = "short"       # under the schema's minimum length
+    server.collection.add(ids=["mem_badrow01"], embeddings=server.EMBED(["deploy freeze"]), metadatas=[{
+        "session_id": sid, "memory_type": "text", "compaction_source": "rlm", "timestamp": bad["timestamp"],
+        "risk_score": 0.0, "encrypted": True, "key_check": session_crypto.key_check(key, sid),
+        "envelope_enc": session_crypto.encrypt(json.dumps(bad), key, sid, "mem_badrow01")}])
+    listed = server.list_session_memories(sid, session_key=key)
+    assert [m.vector_embedding_id for m in listed] == [good.vector_embedding_id]
+    paged = server.page_context("deploy freeze", session_id=sid, session_key=key)
+    assert [m.memory.vector_embedding_id for m in paged.memories] == [good.vector_embedding_id]
+    assert server.run_memory_code("print(len(memories))", session_id=sid, session_key=key).output == "1\n"
+    from server.backfill import backfill
+    assert "mem_badrow01" in backfill()["invalid"]         # the backfill reports it instead of stopping
+
+
 def test_plain_rows_from_before_encryption_are_not_served(server):
     add_raw(server, "mem_legacy01", text_memory("guard-i", "We use PostgreSQL for the vault."),
             drop=("risk_score", "risk_level", "provenance", "signature"))   # a row from before scoring and keys

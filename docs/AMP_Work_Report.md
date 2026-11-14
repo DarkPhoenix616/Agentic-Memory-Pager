@@ -1433,6 +1433,20 @@ Before the fixes: 491 passed, 1 skipped.
 - **Limits:** Landlock is Linux only; on macOS and Windows the first two layers and the resource limits apply. Landlock does not cover UDP.
 - **Tests:** 22 new tests in `tests/test_sandbox.py`. Full suite: 513 passed, 1 skipped.
 
+### 5w.2 One code block with a non-English name broke a chat, and blocked Claude Code saving
+
+- **What was wrong:** the code graph (`_link_calls` in `compactor/ast_code/code_parser.py`) set `symbol.calls` after the symbol was built, so nothing checked the names. `café` is a valid Python name but not a valid `CodeSymbol.calls` entry (ASCII only).
+- **Reproduced, AMP Chat (in-process):** `from shop import café` plus `café()` was stored without an error. From then on `list_session_memories`, `page_context` and `run_memory_code` all raised `ValidationError` for that chat, because `_open_row` rebuilt the memory outside its `try`.
+- **Reproduced, Claude Code (over MCP):** the server refused the memory, so the page-out failed at that chunk on every run. In 3 runs the saved offset never moved, the turn after it was never saved, and the same text memory was stored 3 times.
+- **The fix:**
+  - `_link_calls` keeps only dotted ASCII names.
+  - `store_memory` validates the memory again before storing it, so an in-process caller cannot store one that would not load.
+  - `_open_row` skips a row that fails validation, as it already skipped one that does not decrypt. `server/backfill.py` reports such rows instead of stopping.
+  - `integrations/claude_code/store.py` validates a payload before scoring and signing it, and skips a code file that cannot become a memory (logged in `amp_cc.log`), so the rest of the conversation is still saved.
+- **Found on the way:** the exact-names line was added to a summary after its checks had run. A backticked attack phrase would have been stored unscreened in-process, or redacted by the server after signing (then the signature no longer matched). The summary with the names line now goes through the schema's checks before it is signed.
+- **Checked:** the same script now gives: the chat's three tools answer; the page-out stores 2 text + 1 code memories in run 1, reaches the end of the file, and runs 2 and 3 store nothing.
+- **Tests:** 5 new (`test_ast_compactor.py`, `test_server_guards.py`, `test_claude_code_memory.py`). Full suite: 518 passed, 1 skipped.
+
 ## 6. Decision log
 
 | Date | Decision | Why |
