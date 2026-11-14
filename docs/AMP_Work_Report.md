@@ -1479,6 +1479,15 @@ Before the fixes: 491 passed, 1 skipped.
 - **Limits:** a password with no digit is kept. A made-up name such as `secret_santa_list = build_list_for_2026_party` is hidden by mistake (a long value with a digit under a name with "secret" in it).
 - **Tests:** 19 new in `tests/test_schemas.py`. Full suite: 541 passed, 1 skipped.
 
+### 5w.5 Contradiction marks from hidden and deleted notes
+
+- **What was wrong** (`server/amp_memory_server.py`):
+  - A new high-risk note is hidden from every reader, but it was still compared with older notes and marked them. The docstring said high-risk notes are not checked.
+  - `delete_memory` did not remove the deleted ID from the other notes' `conflicts_with`. Section 5k.6 said deleting the wrong note clears the mark; it did not.
+- **Reproduced:** after storing a hidden attack note and then deleting a second wrong note, the true note still carried `[CONFLICT]` with two IDs the user could never see.
+- **The fix:** `_find_conflicts` skips a high-risk new note. `delete_memory` takes the deleted ID out of the notes it was marked against. `search_vault` and `page_context` return only marks whose other note still exists and is not high-risk, which also covers marks written before this fix.
+- **Tests:** 3 new in `tests/test_conflicts.py`. Full suite: 544 passed, 1 skipped.
+
 ## 6. Decision log
 
 | Date | Decision | Why |

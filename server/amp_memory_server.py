@@ -233,8 +233,11 @@ def _find_conflicts(memory: UnifiedMemory, session_key: str) -> List[str]:
     """IDs of the older memories of the same session that this new text memory
     contradicts: its closest few (CONFLICT_CANDIDATES within CONFLICT_DISTANCE)
     are each checked by the conflict model (harness/conflicts.py). Code
-    memories and high-risk ones are not checked; with the model off, none."""
-    if memory.memory_type != "text" or conflicts.model_name() is None:
+    memories and high-risk ones are not checked; with the model off, none.
+
+    A high-risk new memory is hidden from every reader, so it must not leave
+    a mark on a true older note: the user could never see what it "disagrees" with."""
+    if memory.memory_type != "text" or _is_high_risk(memory) or conflicts.model_name() is None:
         return []
     existing = collection.get(where=_session_where(memory.session_id), limit=CONFLICT_CANDIDATES, include=[])
     count = len(existing.get("ids") or [])         # 0..CONFLICT_CANDIDATES: never ask for more than exist
@@ -264,6 +267,28 @@ def _mark_conflict(chroma_id: str, other_id: str) -> None:
     if other_id not in ids:
         ids = (ids + [other_id])[-MAX_CONFLICTS:]
         collection.update(ids=[chroma_id], metadatas=[{"conflicts_with": ",".join(ids)}])
+
+
+def _unmark_conflict(chroma_id: str, other_id: str) -> None:
+    """Take other_id out of one row's conflicts_with (other_id was deleted)."""
+    rows = collection.get(ids=[chroma_id], include=["metadatas"])
+    if not rows.get("ids"):
+        return
+    ids = _conflict_ids(rows["metadatas"][0])
+    if other_id in ids:
+        collection.update(ids=[chroma_id], metadatas=[{"conflicts_with": ",".join(i for i in ids if i != other_id)}])
+
+
+def _shown_conflicts(meta: Optional[dict]) -> List[str]:
+    """The conflict marks of a row that a reader can still act on: the other
+    memory exists and is not hidden as high-risk. (Marks made before deletes
+    cleaned up after themselves may point at a memory that is gone.)"""
+    ids = _conflict_ids(meta)[-MAX_CONFLICTS:]
+    if not ids:
+        return []
+    rows = collection.get(ids=ids, include=["metadatas"])
+    risk = {i: float((m or {}).get("risk_score") or 0.0) for i, m in zip(rows.get("ids", []), rows.get("metadatas", []))}
+    return [i for i in ids if i in risk and risk[i] < HIGH_RISK_THRESHOLD]
 
 
 def _caller(ctx: Optional[Context]) -> str:
@@ -427,7 +452,7 @@ def _search(query: str, top_k: int, session_id: str, session_key: str) -> List[R
             memory=memory,
             distance=distances[i],
             token_cost=len(encoder.encode(_embedding_text(memory))),
-            conflicts_with=_conflict_ids(metadatas[i])[-MAX_CONFLICTS:],
+            conflicts_with=_shown_conflicts(metadatas[i]),
         ))
         if len(matches) == top_k:
             break
@@ -464,8 +489,11 @@ def delete_memory(memory_id: str, admin_token: str = "", ctx: Optional[Context] 
         if not found.get("ids"):
             _audit("delete_memory", memory_id, caller, "not found")
             return f"Not found: {memory_id}"
-        session_id = ((found.get("metadatas") or [None])[0] or {}).get("session_id", "")
+        meta = (found.get("metadatas") or [None])[0] or {}
+        session_id = meta.get("session_id", "")
         collection.delete(ids=[memory_id])
+        for other_id in _conflict_ids(meta):         # the notes it contradicted are no longer in conflict with it
+            _unmark_conflict(other_id, memory_id)
     except Exception as e:
         _audit("delete_memory", memory_id, caller, f"error: {e}")
         return f"Error deleting {memory_id}: {str(e)}"
