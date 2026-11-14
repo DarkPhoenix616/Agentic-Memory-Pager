@@ -129,7 +129,7 @@ class AMPState(TypedDict):
 
 
 # ---------------------------------------------------------------------------
-# MCP helpers: the memory server's five tools (server/amp_memory_server.py).
+# MCP helpers: the memory server's eight tools (server/amp_memory_server.py).
 # With AMP_MCP_URL set (e.g. http://localhost:8001/mcp) they are called over the
 # Model Context Protocol; otherwise the server module is called in-process.
 # See harness/mcp_client.py. Tests replace these helpers with fakes.
@@ -206,7 +206,9 @@ def token_monitor_node(state: AMPState) -> Dict[str, Any]:
 def _route_from_token_monitor(state: AMPState) -> str:
     """Route to compaction if usage >= threshold, else to LLM reasoning."""
     ratio = state["current_token_count"] / state["token_limit"]
-    if ratio >= state["compaction_threshold"]:
+    # With no chunk left there is nothing to page out: without this check a message that
+    # fills the window by itself sent the graph round the compaction loop until it gave up.
+    if ratio >= state["compaction_threshold"] and state["context_chunks"]:
         logger.info("[TokenMonitor] %.1f%% full — routing to compaction.", ratio * 100)
         return "compaction_dispatch_node"
     return "llm_reasoning_node"
@@ -382,6 +384,9 @@ def _format_memory_line(rm: RetrievedMemory) -> str:
         return ""
     label, body, _ = view
 
+    # No text of a memory can close its own tags: "</MEMORY_ENTRY>" inside a summary or a
+    # signature would end the untrusted block early and let the rest read like the prompt.
+    body = body.replace("</", "<\\/")
     verified, level = _trust_of(mem)
     fingerprint = mem.signature[len("hmac-sha256:"):][:12] if mem.signature else "none"
     conflict = ""

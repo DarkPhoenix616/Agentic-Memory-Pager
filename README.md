@@ -1,4 +1,3 @@
-```markdown
 # Agentic Memory Pager (AMP) 🧠⚡
 > **A Virtual Memory Paging & Long-Term Context Server for AI Agents**
 
@@ -113,7 +112,7 @@ Modern AI coding agents (Claude Code, Cursor, Aider) suffer from **Context Rot**
 ```text
 agentic-memory-pager/
 ├── server/                     # The memory server (MCP) and the sandbox
-│   ├── amp_memory_server.py    # six MCP tools over ChromaDB, with server-side guards
+│   ├── amp_memory_server.py    # eight MCP tools over ChromaDB, with server-side guards
 │   ├── session_crypto.py       # per-session encryption of stored memories
 │   ├── backfill.py             # encrypt / re-score / re-sign memories already in the vault
 │   ├── sandbox.py              # run_memory_code's checks and limits
@@ -272,7 +271,7 @@ Over MCP, the chat app is not the only client. Anything that can reach the serve
 | Secret | Env variable | File | Used for |
 |---|---|---|---|
 | Signing key | `AMP_SIGNING_KEY` | `storage/.amp_signing_key` | Sealing every memory (HMAC-SHA256). The app and the server read the same key, so the server can check and re-sign seals. |
-| Admin token | `AMP_ADMIN_TOKEN` | `storage/.amp_admin_token` | `delete_memory` and `list_all_memories`. The chat app's memory audit sends it; the chat model never can. |
+| Admin token | `AMP_ADMIN_TOKEN` | `storage/.amp_admin_token` | `delete_memory` and `list_all_memories`. Only the harness holds it; the chat model never can. |
 | Session keys | (`AMP_SESSION_KEYS_FILE` moves the file) | `storage/.amp_session_keys` | One key per chat session, kept by the client. The server never stores them. |
 
 All three files are in `.gitignore`. Changing the signing key makes existing memories unverified (READ_ONLY) until they are signed again.
@@ -342,9 +341,13 @@ print(max(db, key=lambda m: m["time"])["text"])
 **What the program sees:** `memories`, a list of simple records, oldest first. Each has `id`, `time`, `kind`, `text`, `decisions`, `bugs`, `constraints` and `file`.
 
 **Where it runs:** in the sandbox (`server/sandbox.py`), behind the memory server, with these protections:
-- **Checked first:** only safe modules can be imported (`json`, `re`, `math`, `collections`…), and `open`, `eval`, `exec` and `__` names are blocked.
+- **Checked first:** only safe modules can be imported (`json`, `re`, `math`, `collections`…). `open`, `eval`, `exec`, private names (`_x`, `__x__`) and attribute names hidden in a `str.format()` template are blocked.
 - **Separate process:** an empty environment, run in a temporary folder.
+- **The process protects itself too**, because a check of the source text can be tricked:
+  - it gets a short list of safe builtins (no `open`, `eval`, `getattr` or the real `__import__`);
+  - an import returns a copy of the module with its public names only, so `collections._sys` or `statistics.sys` are not there to reach `os` through.
 - **Operating-system limits** (Linux/macOS): CPU time, 512 MB of memory, no new processes.
+- **Filesystem and network lock** (Linux, Landlock): the process can read Python's own library folder and nothing else, cannot write any file and cannot open a TCP connection.
 - **Timeout:** the whole process tree is killed on timeout.
 - **Clean output:** secrets are scrubbed, and the output is truncated.
 

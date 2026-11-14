@@ -1,7 +1,7 @@
 """
 harness/mcp_client.py - The memory server, in-process or over MCP
 =================================================================
-    memory_server() -> an object with the memory server's six tools:
+    memory_server() -> an object with the memory server's eight tools:
         store_memory(memory, session_key)                           -> UnifiedMemory
         search_vault(query, top_k, session_id, session_key)         -> List[RetrievedMemory]
         page_context(query, total_budget, session_id, session_key)  -> PageContextResult
@@ -64,7 +64,7 @@ class MCPMemoryClient:
         self._ready = threading.Event()
         self._error: Optional[BaseException] = None
 
-    # -- the six tools ---------------------------------------------------------
+    # -- the eight tools ---------------------------------------------------------
 
     def store_memory(self, memory: UnifiedMemory, session_key: str = "") -> UnifiedMemory:
         return UnifiedMemory.model_validate(self._call(

@@ -446,3 +446,42 @@ class TestSerialization:
         """CompactionRoute enum should have the expected string values."""
         assert CompactionRoute.AST == "ast"
         assert CompactionRoute.RLM == "rlm"
+
+
+# ---------------------------------------------------------------------------
+# Secret scrubbing: key formats found missing in the 2026-11-14 review
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, kept", [
+    ("my key is sk-ant-api03-AbCdEfGh_IjKlMnOpQrStUvWxYz0123456789-AbCdEfGhIjKlMn end", "my key is [REDACTED_SECRET] end"),
+    ("use sk-proj-AbCd_EfGhIjKlMnOp-QrStUvWxYz0123456789AbCdEfGh here", "use [REDACTED_SECRET] here"),
+    ("slack xoxb-" + "123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx ok", "slack [REDACTED_SECRET] ok"),
+    ("google AIzaSyA1234567890abcdefghijklmnopqrstuvw ok", "google [REDACTED_SECRET] ok"),
+    ("jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c ok",
+     "jwt [REDACTED_SECRET] ok"),
+    ("DATABASE_URL=postgres://admin:S3cretPass@db.example.com/prod",
+     "DATABASE_URL=postgres://admin:[REDACTED_SECRET]@db.example.com/prod"),
+    ("aws_secret_access_key = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "[REDACTED_SECRET]"),
+    ("password = hunter2secret and more", "[REDACTED_SECRET] and more"),
+])
+def test_more_secret_formats_are_scrubbed(text, kept):
+    from harness.guardrails import _scrub_secrets
+    assert _scrub_secrets(text) == kept
+
+
+@pytest.mark.parametrize("text", [
+    "token_limit = DEFAULT_TOKEN_LIMIT",
+    "max_tokens = 1024",
+    "the password: it must be long",
+    "def login(user, password=DEFAULT_PASSWORD):",
+    "password = request.form['password']",
+    "open http://localhost:8001/mcp and https://example.com:443/a",
+    "ssh://git@github.com:22/repo.git",
+    "tokens: 78,239 to 6,883",
+    "api_key: str = None",
+    "the risk-free task-list",
+    "AMP_SESSION_KEYS_FILE=storage/.amp_session_keys",
+])
+def test_ordinary_text_about_keys_and_tokens_is_kept(text):
+    from harness.guardrails import _scrub_secrets
+    assert _scrub_secrets(text) == text

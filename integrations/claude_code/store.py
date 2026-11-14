@@ -181,8 +181,12 @@ def _compact_code(content: str, path: str, language: str, tokens: int):
 
 
 def _seal_and_store(server, session: str, key: str, kind: str, payload, tokens: int):
+    """Raises ValueError (pydantic's ValidationError) when the payload is not a valid memory."""
     from harness.guardrails import UnifiedMemory, score_payload
     from harness.signing import sign_memory
+    # Validated again before it is scored and signed: the memory server validates what
+    # it receives, and what it would change or refuse must be settled here first.
+    payload = type(payload).model_validate(payload.model_dump())
     provenance = "codebase" if kind == "code" else "user_input"
     risk, _ = score_payload(payload, provenance=provenance)                     # Layer 2
     memory = UnifiedMemory(session_id=session, memory_type=kind, compaction_source="ast" if kind == "code" else "rlm",
@@ -191,6 +195,17 @@ def _seal_and_store(server, session: str, key: str, kind: str, payload, tokens: 
                            raw_token_count=max(tokens, 1), risk_score=risk, provenance=provenance)
     memory.signature = sign_memory(memory)                                       # Layer 3: sign last
     return server.store_memory(memory, session_key=key)
+
+
+def _with_names(schema, names: List[str]):
+    """The summary with the exact names added on their own line. The schema's
+    checks run again on the new summary (Layer 1 screening); if it does not
+    pass them, the summary stays as the summarizer wrote it."""
+    summary = (schema.factual_summary.rstrip() + "\nNames: " + ", ".join(f"`{n}`" for n in names))[:8000]
+    try:
+        return type(schema).model_validate({**schema.model_dump(), "factual_summary": summary})
+    except ValueError:
+        return schema
 
 
 def _store_chunk(server, session: str, key: str, chunk: Chunk, state: dict) -> Dict[str, int]:
@@ -203,8 +218,7 @@ def _store_chunk(server, session: str, key: str, chunk: Chunk, state: dict) -> D
         schema = _summarize(text, chunk.tokens, timeframe)
         names = exact_names(text)
         if names:                              # kept word for word next to the summary
-            schema.factual_summary = (schema.factual_summary.rstrip()
-                                      + "\nNames: " + ", ".join(f"`{n}`" for n in names))[:8000]
+            schema = _with_names(schema, names)
         _seal_and_store(server, session, key, "text", schema, chunk.tokens)
         done["text"] += 1
         done["raw_tokens"] += chunk.tokens
@@ -216,11 +230,17 @@ def _store_chunk(server, session: str, key: str, chunk: Chunk, state: dict) -> D
         if state["files"].get(path) == digest:
             continue                           # stored before, unchanged
         tokens = count_tokens(content)
-        schema = _compact_code(_scrub_secrets(content), path, language, tokens)
         state["files"][path] = digest
-        if not schema.symbols:
-            continue                           # nothing to find it by (an empty or docstring-only file)
-        _seal_and_store(server, session, key, "code", schema, tokens)
+        try:
+            schema = _compact_code(_scrub_secrets(content), path, language, tokens)
+            if not schema.symbols:
+                continue                       # nothing to find it by (an empty or docstring-only file)
+            _seal_and_store(server, session, key, "code", schema, tokens)
+        except ValueError as err:
+            # One file that cannot become a memory must not stop the page-out: before this,
+            # the run failed at the same file every time and nothing after it was ever saved.
+            proj.log(f"page-out: {path} was skipped, it is not a valid code memory ({str(err)[:160]})")
+            continue
         done["code"] += 1
         done["raw_tokens"] += tokens
     return done

@@ -72,6 +72,7 @@ def backfill(apply: bool = False, sign_unsigned: bool = False) -> Dict[str, obje
     not_verifying: List[str] = []
     now_high_risk: List[str] = []
     no_key: List[str] = []
+    invalid: List[str] = []
     changes: List[str] = []
 
     rows = zip(data.get("ids", []), data.get("metadatas", []), data.get("embeddings", []), data.get("documents", []))
@@ -103,8 +104,13 @@ def backfill(apply: bool = False, sign_unsigned: bool = False) -> Dict[str, obje
                 key = session_key(session_id) if apply else secrets.token_hex(32)
                 new_keys[session_id] = key
 
-        stored = json.loads(envelope)
-        memory = UnifiedMemory.model_validate(stored)
+        try:
+            stored = json.loads(envelope)
+            memory = UnifiedMemory.model_validate(stored)
+        except ValueError:                      # the server skips such a row too (_open_row)
+            stats["skipped: not a valid memory"] += 1
+            invalid.append(chroma_id)
+            continue
         memory.vector_embedding_id = chroma_id
         unscored = "risk_score" not in stored
         verified = verify_memory(memory)
@@ -161,7 +167,7 @@ def backfill(apply: bool = False, sign_unsigned: bool = False) -> Dict[str, obje
     if new_keys:
         stats["new session keys" + ("" if apply else " (would be made)")] = len(new_keys)
     return {"counts": dict(stats), "changes": changes, "now_high_risk": now_high_risk,
-            "not_verifying": not_verifying, "no_key": no_key, "new_key_sessions": sorted(new_keys),
+            "not_verifying": not_verifying, "no_key": no_key, "invalid": invalid, "new_key_sessions": sorted(new_keys),
             "applied": apply}
 
 
@@ -242,6 +248,8 @@ def main(argv=None) -> None:
         print("  signature does not verify, look at these: " + ", ".join(report["not_verifying"]))
     if report["no_key"]:
         print("  cannot be read (no key in the keyring): " + ", ".join(report["no_key"]))
+    if report["invalid"]:
+        print("  not a valid memory (skipped; an admin can delete these): " + ", ".join(report["invalid"]))
     if not args.apply:
         print("Dry run: nothing was written. Add --apply to write the changes.")
     elif report["counts"].get("encrypted (were plain)"):

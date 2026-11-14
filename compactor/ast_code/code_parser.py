@@ -306,6 +306,12 @@ def _called_names(func: ast.AST, class_name: str) -> List[str]:
     return [name for _, _, name in sorted(found)]
 
 
+def _valid_call(name: str) -> bool:
+    """A dotted ASCII name, as CodeSymbol.calls requires (a name such as `café`
+    is a valid Python identifier but not a valid entry)."""
+    return len(name) <= MAX_NAME and all(_IDENTIFIER_RE.match(part) for part in name.split("."))
+
+
 def _link_calls(out: "_Extracted") -> None:
     """Keep the calls to what this file defines or imports by name: the file's code graph."""
     defined = {s.name for s in out.symbols if s.type != "variable"}
@@ -313,7 +319,7 @@ def _link_calls(out: "_Extracted") -> None:
         calls: List[str] = []
         for name in out.raw_calls.get(symbol.name, []):
             known = name in defined or name.split(".", 1)[0] in out.imported
-            if known and name != symbol.name and name not in calls and len(name) <= MAX_NAME:
+            if known and name != symbol.name and name not in calls and _valid_call(name):
                 calls.append(name)
         symbol.calls = calls[:MAX_CALLS]
 
@@ -438,7 +444,7 @@ def _summary(file_path: str, language: str, out: _Extracted, strategy: str, tota
         f"{language} file {file_path}: {counts['class']} classes, {counts['function']} functions, "
         f"{counts['method']} methods, {counts['variable']} variables, {len(out.imports)} imports."
     )
-    if strategy != "full":
+    if strategy not in ("full", "tree-sitter"):      # both are complete parses
         parts.append(f"Partial parse ({strategy}).")
     if total_symbols > len(out.symbols):
         parts.append(f"Only the first {len(out.symbols)} of {total_symbols} symbols are kept.")

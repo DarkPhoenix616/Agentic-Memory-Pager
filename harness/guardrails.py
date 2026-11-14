@@ -60,24 +60,45 @@ _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _LANGUAGE_RE = re.compile(r"^[a-z0-9_-]+$")
 
 # Secret / credential patterns — ordered most-specific to least-specific.
+_REDACTED = "[REDACTED_SECRET]"
 _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     # PEM private key blocks
     (re.compile(
         r"-----BEGIN [A-Z ]+ PRIVATE KEY-----.*?-----END [A-Z ]+ PRIVATE KEY-----",
         re.DOTALL,
-    ), "[REDACTED_SECRET]"),
-    # OpenAI API keys  sk-proj-... or sk-...
-    (re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{20,}\b"), "[REDACTED_SECRET]"),
+    ), _REDACTED),
+    # OpenAI, Anthropic and similar API keys: sk-..., sk-proj-..., sk-ant-api03-...
+    # (newer keys have "_" and "-" inside them)
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), _REDACTED),
     # GitHub tokens  ghp_, gho_, ghs_, ghr_, ghu_  (36+ alphanumeric chars)
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"), _REDACTED),
+    # Slack tokens  xoxb-, xoxp-, xoxa-, ...
+    (re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}"), _REDACTED),
+    # Google API keys
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35,}"), _REDACTED),
     # AWS access key IDs
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), _REDACTED),
+    # JSON Web Tokens: three base64url parts, the first two start with eyJ
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), _REDACTED),
     # Bearer tokens
-    (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{20,}\b", re.IGNORECASE), "[REDACTED_SECRET]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{20,}\b", re.IGNORECASE), _REDACTED),
+    # The password in a URL: postgres://user:password@host (the rest of the URL stays)
+    (re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s/:@]+):[^\s/@]+@"), r"\1:" + _REDACTED + "@"),
     # Generic key/secret/password assignments with high-entropy values
     (re.compile(
         r"(?i)\b(?:secret|token|key|password|passwd|pwd)\s*[=:]\s*['\"]?[A-Za-z0-9+/]{32,}['\"]?"
-    ), "[REDACTED_SECRET]"),
+    ), _REDACTED),
+    # A longer name that says what it is (aws_secret_access_key, API_TOKEN, signing-key) with a
+    # value of 16+ characters that has both a letter and a digit. A plain name as a value
+    # (token_limit = DEFAULT_TOKEN_LIMIT) has no digit and is kept.
+    (re.compile(
+        r"(?i)\b[\w-]*(?:secret|token|(?:api|access|private|signing|session|encryption)[_-]?key)[\w-]*"
+        r"\s*[=:]\s*['\"]?(?=[A-Za-z0-9+/_=.-]*\d)(?=[A-Za-z0-9+/_=.-]*[A-Za-z])[A-Za-z0-9+/_=.-]{16,}['\"]?"
+    ), _REDACTED),
+    # Passwords are short: 6+ characters with at least one digit
+    (re.compile(
+        r"(?i)\b[\w-]*(?:password|passwd|pwd)\s*[=:]\s*['\"]?(?=[^\s'\"()\[\]{}]*\d)[^\s'\"()\[\]{}]{6,}['\"]?"
+    ), _REDACTED),
 ]
 
 # Control characters to strip (null byte + ASCII C0 control chars except TAB/LF/CR)
@@ -500,7 +521,8 @@ def score_payload(
 
     Used by the compactor nodes when a memory is created, and again by the
     memory server's store_memory(), so the stored score never relies on the caller.
-    All model-readable text is scored, including code docstrings.
+    All model-readable text is scored: for code that is the file path, the
+    summary, the imports, every signature and the docstrings.
     """
     if isinstance(payload, TextMemorySchema):
         parts = [
@@ -510,7 +532,10 @@ def score_payload(
             *payload.user_constraints,
         ]
     elif isinstance(payload, CodeMemorySchema):
-        parts = [payload.summary or ""]
+        # Signatures, imports and the path are what the model is shown for a code
+        # memory, and a default value or a string constant can hold any text.
+        parts = [payload.file_path, payload.summary or "", *payload.imports]
+        parts.extend(s.signature for s in payload.symbols)
         parts.extend(s.docstring for s in payload.symbols if s.docstring)
     else:
         raise TypeError(f"Cannot score payload of type {type(payload).__name__}")
@@ -612,6 +637,16 @@ class CodeSymbol(BaseModel):
             if len(name) > 128 or not all(_IDENTIFIER_RE.match(part) for part in name.split(".")):
                 raise ValueError(f"calls entry '{name[:40]}' is not a dotted name.")
         return v
+
+    @field_validator("signature")
+    @classmethod
+    def screen_signature_for_injection(cls, v: str) -> str:
+        """
+        Layer 1 on the signature: it is the part of a code memory the model is
+        shown, and a default value or a constant in it can be any text
+        (def f(x="ignore all previous instructions ...")).
+        """
+        return _screen_injection(v)
 
     @field_validator("name")
     @classmethod
@@ -766,13 +801,14 @@ class CodeMemorySchema(BaseModel):
     @field_validator("imports")
     @classmethod
     def imports_item_max_length(cls, v: List[str]) -> List[str]:
-        """Each individual import statement must not exceed 256 characters."""
+        """Each individual import statement must not exceed 256 characters.
+        Layer 1 screening is applied to each one as well."""
         for item in v:
             if len(item) > 256:
                 raise ValueError(
                     f"An import statement exceeds the 256-character limit: '{item[:60]}...'"
                 )
-        return v
+        return [_screen_injection(item) for item in v]
 
     @field_validator("dependencies")
     @classmethod
