@@ -60,24 +60,45 @@ _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 _LANGUAGE_RE = re.compile(r"^[a-z0-9_-]+$")
 
 # Secret / credential patterns — ordered most-specific to least-specific.
+_REDACTED = "[REDACTED_SECRET]"
 _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     # PEM private key blocks
     (re.compile(
         r"-----BEGIN [A-Z ]+ PRIVATE KEY-----.*?-----END [A-Z ]+ PRIVATE KEY-----",
         re.DOTALL,
-    ), "[REDACTED_SECRET]"),
-    # OpenAI API keys  sk-proj-... or sk-...
-    (re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{20,}\b"), "[REDACTED_SECRET]"),
+    ), _REDACTED),
+    # OpenAI, Anthropic and similar API keys: sk-..., sk-proj-..., sk-ant-api03-...
+    # (newer keys have "_" and "-" inside them)
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}"), _REDACTED),
     # GitHub tokens  ghp_, gho_, ghs_, ghr_, ghu_  (36+ alphanumeric chars)
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"), _REDACTED),
+    # Slack tokens  xoxb-, xoxp-, xoxa-, ...
+    (re.compile(r"\bxox[abeoprs]-[A-Za-z0-9-]{10,}"), _REDACTED),
+    # Google API keys
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35,}"), _REDACTED),
     # AWS access key IDs
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), _REDACTED),
+    # JSON Web Tokens: three base64url parts, the first two start with eyJ
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), _REDACTED),
     # Bearer tokens
-    (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{20,}\b", re.IGNORECASE), "[REDACTED_SECRET]"),
+    (re.compile(r"\bBearer\s+[A-Za-z0-9\-._~+/]{20,}\b", re.IGNORECASE), _REDACTED),
+    # The password in a URL: postgres://user:password@host (the rest of the URL stays)
+    (re.compile(r"\b([a-z][a-z0-9+.-]*://[^\s/:@]+):[^\s/@]+@"), r"\1:" + _REDACTED + "@"),
     # Generic key/secret/password assignments with high-entropy values
     (re.compile(
         r"(?i)\b(?:secret|token|key|password|passwd|pwd)\s*[=:]\s*['\"]?[A-Za-z0-9+/]{32,}['\"]?"
-    ), "[REDACTED_SECRET]"),
+    ), _REDACTED),
+    # A longer name that says what it is (aws_secret_access_key, API_TOKEN, signing-key) with a
+    # value of 16+ characters that has both a letter and a digit. A plain name as a value
+    # (token_limit = DEFAULT_TOKEN_LIMIT) has no digit and is kept.
+    (re.compile(
+        r"(?i)\b[\w-]*(?:secret|token|(?:api|access|private|signing|session|encryption)[_-]?key)[\w-]*"
+        r"\s*[=:]\s*['\"]?(?=[A-Za-z0-9+/_=.-]*\d)(?=[A-Za-z0-9+/_=.-]*[A-Za-z])[A-Za-z0-9+/_=.-]{16,}['\"]?"
+    ), _REDACTED),
+    # Passwords are short: 6+ characters with at least one digit
+    (re.compile(
+        r"(?i)\b[\w-]*(?:password|passwd|pwd)\s*[=:]\s*['\"]?(?=[^\s'\"()\[\]{}]*\d)[^\s'\"()\[\]{}]{6,}['\"]?"
+    ), _REDACTED),
 ]
 
 # Control characters to strip (null byte + ASCII C0 control chars except TAB/LF/CR)

@@ -1465,6 +1465,20 @@ Before the fixes: 491 passed, 1 skipped.
   The 2 high-risk files are the same as in section 5b (`graph.py` and `guardrails.py`, which quote attack phrases). The 2 new "suspicious" ones are `harness/mcp_client.py` and `server/amp_memory_server.py`: their signatures are literally `def store_memory(`, `def delete_memory(`, which the tool-call rule counts. They are still shown, at READ_ONLY. One signature in the repo is redacted (in `guardrails.py`). The live run took 76 s.
 - **Tests:** 4 new in `tests/test_phase2_risk_scoring.py`. Full suite: 522 passed, 1 skipped.
 
+### 5w.4 The secret scrubber missed common key formats
+
+- **What was wrong:** `_SECRET_PATTERNS` in `harness/guardrails.py` knew `sk-` keys made of letters and digits only, GitHub tokens, AWS key IDs, Bearer tokens, and `key = <32+ characters>`.
+- **Reproduced:** 8 of 8 of these came back unchanged: an Anthropic-style `sk-ant-api03-...` key, an `sk-proj-` key with `_` and `-` inside, a Slack `xoxb-` token, a Google `AIza...` key, a JWT, `aws_secret_access_key = ...`, `postgres://admin:S3cretPass@host/prod`, and `password = hunter2secret`. This matters most for the Claude Code integration, where pasted config and `.env` lines are common.
+- **The fix:** new patterns for each of them.
+  - `sk-` keys may contain `_` and `-`.
+  - In a URL only the password is replaced; the scheme, user and host stay.
+  - A name that says what it is (`*secret*`, `*token*`, `api_key`, `access_key`, `signing_key`, ...) hides a value of 16 or more characters that has both a letter and a digit.
+  - `password` / `passwd` / `pwd` hide a value of 6 or more characters with at least one digit.
+- **Why the digit rules:** in a coding chat, `token_limit = DEFAULT_TOKEN_LIMIT` and `password=DEFAULT_PASSWORD` are names, not secrets, and the summaries must keep exact names.
+- **Checked:** 8 of 8 are now scrubbed, and 11 of 11 ordinary lines about keys and tokens (`max_tokens = 1024`, `http://localhost:8001/mcp`, `ssh://git@github.com:22/repo.git`, `api_key: str = None`, ...) are unchanged.
+- **Limits:** a password with no digit is kept. A made-up name such as `secret_santa_list = build_list_for_2026_party` is hidden by mistake (a long value with a digit under a name with "secret" in it).
+- **Tests:** 19 new in `tests/test_schemas.py`. Full suite: 541 passed, 1 skipped.
+
 ## 6. Decision log
 
 | Date | Decision | Why |
