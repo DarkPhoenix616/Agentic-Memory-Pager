@@ -382,6 +382,9 @@ def _format_memory_line(rm: RetrievedMemory) -> str:
         return ""
     label, body, _ = view
 
+    # No text of a memory can close its own tags: "</MEMORY_ENTRY>" inside a summary or a
+    # signature would end the untrusted block early and let the rest read like the prompt.
+    body = body.replace("</", "<\\/")
     verified, level = _trust_of(mem)
     fingerprint = mem.signature[len("hmac-sha256:"):][:12] if mem.signature else "none"
     conflict = ""

@@ -500,7 +500,8 @@ def score_payload(
 
     Used by the compactor nodes when a memory is created, and again by the
     memory server's store_memory(), so the stored score never relies on the caller.
-    All model-readable text is scored, including code docstrings.
+    All model-readable text is scored: for code that is the file path, the
+    summary, the imports, every signature and the docstrings.
     """
     if isinstance(payload, TextMemorySchema):
         parts = [
@@ -510,7 +511,10 @@ def score_payload(
             *payload.user_constraints,
         ]
     elif isinstance(payload, CodeMemorySchema):
-        parts = [payload.summary or ""]
+        # Signatures, imports and the path are what the model is shown for a code
+        # memory, and a default value or a string constant can hold any text.
+        parts = [payload.file_path, payload.summary or "", *payload.imports]
+        parts.extend(s.signature for s in payload.symbols)
         parts.extend(s.docstring for s in payload.symbols if s.docstring)
     else:
         raise TypeError(f"Cannot score payload of type {type(payload).__name__}")
@@ -612,6 +616,16 @@ class CodeSymbol(BaseModel):
             if len(name) > 128 or not all(_IDENTIFIER_RE.match(part) for part in name.split(".")):
                 raise ValueError(f"calls entry '{name[:40]}' is not a dotted name.")
         return v
+
+    @field_validator("signature")
+    @classmethod
+    def screen_signature_for_injection(cls, v: str) -> str:
+        """
+        Layer 1 on the signature: it is the part of a code memory the model is
+        shown, and a default value or a constant in it can be any text
+        (def f(x="ignore all previous instructions ...")).
+        """
+        return _screen_injection(v)
 
     @field_validator("name")
     @classmethod
@@ -766,13 +780,14 @@ class CodeMemorySchema(BaseModel):
     @field_validator("imports")
     @classmethod
     def imports_item_max_length(cls, v: List[str]) -> List[str]:
-        """Each individual import statement must not exceed 256 characters."""
+        """Each individual import statement must not exceed 256 characters.
+        Layer 1 screening is applied to each one as well."""
         for item in v:
             if len(item) > 256:
                 raise ValueError(
                     f"An import statement exceeds the 256-character limit: '{item[:60]}...'"
                 )
-        return v
+        return [_screen_injection(item) for item in v]
 
     @field_validator("dependencies")
     @classmethod
