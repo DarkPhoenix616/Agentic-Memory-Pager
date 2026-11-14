@@ -342,9 +342,13 @@ print(max(db, key=lambda m: m["time"])["text"])
 **What the program sees:** `memories`, a list of simple records, oldest first. Each has `id`, `time`, `kind`, `text`, `decisions`, `bugs`, `constraints` and `file`.
 
 **Where it runs:** in the sandbox (`server/sandbox.py`), behind the memory server, with these protections:
-- **Checked first:** only safe modules can be imported (`json`, `re`, `math`, `collections`…), and `open`, `eval`, `exec` and `__` names are blocked.
+- **Checked first:** only safe modules can be imported (`json`, `re`, `math`, `collections`…). `open`, `eval`, `exec`, private names (`_x`, `__x__`) and attribute names hidden in a `str.format()` template are blocked.
 - **Separate process:** an empty environment, run in a temporary folder.
+- **The process protects itself too**, because a check of the source text can be tricked:
+  - it gets a short list of safe builtins (no `open`, `eval`, `getattr` or the real `__import__`);
+  - an import returns a copy of the module with its public names only, so `collections._sys` or `statistics.sys` are not there to reach `os` through.
 - **Operating-system limits** (Linux/macOS): CPU time, 512 MB of memory, no new processes.
+- **Filesystem and network lock** (Linux, Landlock): the process can read Python's own library folder and nothing else, cannot write any file and cannot open a TCP connection.
 - **Timeout:** the whole process tree is killed on timeout.
 - **Clean output:** secrets are scrubbed, and the output is truncated.
 

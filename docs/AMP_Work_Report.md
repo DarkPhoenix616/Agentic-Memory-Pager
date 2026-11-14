@@ -1410,6 +1410,29 @@ The compaction went from 78,239 to 6,883 tokens. An answer that starts "I don't 
 - **The chat-file format is Claude Code's own** (read here as of 2.1.323). It is read defensively, but it may change.
 - **`.mcp.json` holds this computer's paths.** Keep it out of shared commits, or use the local settings.
 
+## 5w. Code review and fixes (2026-11-14)
+
+A review of the whole project (correctness, the guard layers, encryption, the sandbox, the Claude Code hooks, tests, docs against code) gave 13 findings. Each one was first reproduced with a small script on temporary folders, then fixed on the branch `review/fixes`, one commit per fix, with a test that fails on the old code. The full test suite was run after every fix.
+
+Before the fixes: 491 passed, 1 skipped.
+
+### 5w.1 The sandbox could be escaped
+
+- **What was wrong:** `check_code` only looked at the source text: imports, a list of names, and attributes starting with `__`. An allowed module holds the modules it imported itself, and the child process could open any file of the user.
+- **Reproduced:** this passed the check, printed a file outside the sandbox and wrote a new one:
+  `import collections; m = collections._sys.modules; print(m["builtins"].open(PATH).read())`.
+  So code run for one chat could have read `storage/.amp_session_keys` (every chat's key) or overwritten the signing key. `"{0.__class__.__mro__}".format(memories)` also passed.
+- **Why it matters:** `run_memory_code` runs Python that an 8B model writes, and a planted note can shape that code.
+- **The fix, in three layers** (`server/sandbox.py`, `server/sandbox_runner.py`):
+  - **Source check:** any attribute or imported name starting with `_` is blocked (a namedtuple's `_asdict`, `_replace`, `_fields`, `_make` stay allowed), and so are frame attributes (`gi_frame`, `f_back`, `f_globals`, ...) and `case object(__class__=c)`. `.format()` is allowed only on a plain string literal whose fields just name their arguments.
+  - **The child process:** the code gets a short list of safe builtins (no `open`, `eval`, `exec`, `getattr`, real `__import__`). An import returns a copy of the module with public names only; modules it imported itself (`collections._sys`, `statistics.sys`, `json.codecs`) are left out, and so is `string.Formatter` (its `get_field` reads any attribute by name).
+  - **The kernel (Linux, Landlock):** before the code runs, the child gives up the filesystem and TCP. It can read Python's library folder, nothing else; it cannot write.
+- **One thing found on the way:** C functions inside Python import through the same hook (`datetime.strftime` loads `time`, `strptime` loads `_strptime`). They pass a list where an import statement passes a tuple, so those calls are let through and get nothing back.
+- **Checked:** the escape above is now refused at the source check ("access to '_sys' is not allowed"), and no file is written. Started directly, without the source check, the child refuses 10 of 10 escape attempts. With Landlock on (kernel 7.0, Landlock is in the LSM list), a locked child was refused a file read, a file write, a folder listing and a TCP connection, and could still import from Python's library. A program using all 8 allowed modules, `strptime`, `strftime`, regex replacement, a class, a namedtuple and plain `.format()` gives the same output as before.
+- **Also:** `server/test_sandbox.py` was a demo script, not a test, and pytest ran it on every collection. It is now `server/sandbox_demo.py` (`python -m server.sandbox_demo`).
+- **Limits:** Landlock is Linux only; on macOS and Windows the first two layers and the resource limits apply. Landlock does not cover UDP.
+- **Tests:** 22 new tests in `tests/test_sandbox.py`. Full suite: 513 passed, 1 skipped.
+
 ## 6. Decision log
 
 | Date | Decision | Why |

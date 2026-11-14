@@ -6,6 +6,8 @@ import sys
 import tempfile
 import ast
 import json
+import re
+import string
 
 RUNNER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sandbox_runner.py")
 
@@ -32,6 +34,32 @@ BLOCKED_NAMES = {
     "globals", "locals", "vars", "getattr", "setattr", "delattr",
     "exit", "quit", "help",
 }
+# Attributes that lead from a generator, a frame or a traceback to the globals
+# of the code around it.
+BLOCKED_ATTRIBUTES = {
+    "gi_frame", "gi_code", "cr_frame", "cr_code", "ag_frame", "ag_code",
+    "f_back", "f_globals", "f_locals", "f_builtins", "f_code", "tb_frame", "tb_next",
+}
+# A leading underscore is private (collections._sys is the sys module), except
+# for the methods a namedtuple gives its users.
+ALLOWED_PRIVATE = {"_asdict", "_replace", "_fields", "_make"}
+_PLAIN_FIELD = re.compile(r"^[A-Za-z0-9_]*$")
+
+
+def _plain_format_string(text):
+    """True if a str.format() template only names its arguments ("{}", "{0}",
+    "{name:>10}"). "{0.__class__}" or "{0[key]}" reads attributes by name,
+    which the checks below could not see."""
+    try:
+        fields = list(string.Formatter().parse(text))
+    except ValueError:
+        return False
+    for _, name, spec, _ in fields:
+        if name is not None and not _PLAIN_FIELD.match(name):
+            return False
+        if spec and ("{" in spec) and ("." in spec or "[" in spec):
+            return False
+    return True
 
 
 def check_code(code):
@@ -41,22 +69,44 @@ def check_code(code):
     except SyntaxError as e:
         return f"SyntaxError: {e.msg} (line {e.lineno})"
 
+    # "...".format(...) on a plain string literal is fine; any other use of .format is not.
+    plain_formats = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "format"
+                and isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)
+                and _plain_format_string(node.func.value.value)):
+            plain_formats.add(id(node.func))
+
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 root = alias.name.split(".")[0]
                 if root not in ALLOWED_IMPORTS:
                     return f"import of '{root}' is not allowed"
+                if any(part.startswith("_") for part in alias.name.split(".")):
+                    return f"import of '{alias.name}' is not allowed"
         elif isinstance(node, ast.ImportFrom):
-            root = (node.module or "").split(".")[0]
-            if node.level or root not in ALLOWED_IMPORTS:
+            module = node.module or ""
+            if node.level or module.split(".")[0] not in ALLOWED_IMPORTS \
+                    or any(part.startswith("_") for part in module.split(".")):
                 return f"import from '{node.module}' is not allowed"
+            for alias in node.names:
+                if alias.name.startswith("_"):
+                    return f"import of '{alias.name}' is not allowed"
         elif isinstance(node, ast.Name):
             if node.id in BLOCKED_NAMES or node.id.startswith("__"):
                 return f"use of '{node.id}' is not allowed"
         elif isinstance(node, ast.Attribute):
-            if node.attr.startswith("__"):
+            private = node.attr.startswith("_") and node.attr not in ALLOWED_PRIVATE
+            if private or node.attr in BLOCKED_ATTRIBUTES:
                 return f"access to '{node.attr}' is not allowed"
+            if node.attr in ("format", "format_map") and id(node) not in plain_formats:
+                return ("str.format() is only allowed on a plain string such as '{} items'.format(n); "
+                        "use an f-string instead")
+        elif isinstance(node, ast.MatchClass):
+            for name in node.kwd_attrs:              # case object(__class__=c) reads an attribute too
+                if name.startswith("_"):
+                    return f"access to '{name}' is not allowed"
     return None
 
 
@@ -122,10 +172,13 @@ def run_code(code, memories=None, timeout=DEFAULT_TIMEOUT, scrub=None):
 
     Returns {"ok", "output", "error", "memories_loaded"}.
 
-    Besides check_code, the child runs with no environment, in an empty temporary
-    folder, under resource limits (CPU, memory, file size, no new processes; set by
-    sandbox_runner.py on Linux/macOS), and the whole process tree is killed when it
-    runs past `timeout`.
+    check_code reads the source first, but a source check can be tricked, so the
+    child (sandbox_runner.py) protects itself as well: no environment, an empty
+    temporary folder, resource limits (CPU, memory, file size, no new processes;
+    Linux/macOS), Landlock (Linux: no file outside Python's library can be read,
+    nothing can be written, no TCP), a short list of safe builtins, and imports
+    that return public copies of the allowed modules only. The whole process
+    tree is killed when it runs past `timeout`.
     """
     memories = memories or []
     loaded = len(memories)
@@ -135,7 +188,8 @@ def run_code(code, memories=None, timeout=DEFAULT_TIMEOUT, scrub=None):
         return _result(False, "", f"Blocked: {problem}", loaded, scrub)
 
     try:
-        payload = json.dumps({"code": code, "memories": memories, "cpu_seconds": int(timeout) + 1})
+        payload = json.dumps({"code": code, "memories": memories, "cpu_seconds": int(timeout) + 1,
+                              "allowed_imports": sorted(ALLOWED_IMPORTS)})
     except (TypeError, ValueError) as e:
         return _result(False, "", f"memories must be JSON-serializable: {e}", 0, scrub)
 
