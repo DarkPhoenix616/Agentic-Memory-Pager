@@ -112,3 +112,12 @@ def test_single_short_message_is_stored_as_written(stored, monkeypatch):
 def test_no_chunks_is_a_no_op(stored):
     assert graph.rlm_summarizer_node(make_state([])) == {}
     assert stored == []
+
+
+def test_an_empty_context_is_never_sent_to_compaction():
+    """A message that fills the window by itself has nothing to page out: answer, do not loop."""
+    from harness import graph
+    state = {"current_token_count": 950, "token_limit": 1000, "compaction_threshold": 0.8, "context_chunks": []}
+    assert graph._route_from_token_monitor(state) == "llm_reasoning_node"
+    state["context_chunks"] = [{"role": "user", "type": "text", "content": "hello"}]
+    assert graph._route_from_token_monitor(state) == "compaction_dispatch_node"

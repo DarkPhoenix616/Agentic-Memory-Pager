@@ -22,6 +22,7 @@ venv `AgenticMemoryPager/.venv` (git-ignored).
 
 | Part | Branch | State |
 |---|---|---|
+| Code review and fixes (user request, 2026-11-14) | `review/fixes` | **7 of 13 findings fixed**, each reproduced first and tested: the sandbox escape, a code memory that broke a chat and blocked Claude Code saving, code signatures skipping Layers 1 and 2, missing secret formats, wrong contradiction marks, a graph loop, and docs. 545 tests pass. The 6 still open are listed in 5w.8. Section 5w. |
 | AMP for Claude Code (user request, 2026-11-14) | `feature/claude-code-memory` | **Done.** Hooks save the conversation to the vault (RLM/AST, signed, encrypted) before Claude Code compacts, and page the matching notes in on every prompt; a `recall` MCP tool; a one-command installer. Real Claude Code, 8 facts buried in long pastes, then `/compact`: **8/8 with AMP, 5/8 without**. 491 tests pass. Section 5v. |
 | The browser kept running the old page script (2026-11-13) | `fix/versioned-assets` (merged, then deleted) | **Done.** The page now loads `app.js` and `style.css` by version (`?v=<mtime>`), so a changed file always gets a new address. 462 tests pass. Section 5s. |
 | New layout: chat sidebar and a closable stats panel (user request, 2026-11-14) | `ui/sidebar-layout` (merged, then deleted) | **Done.** Chats in a left sidebar by name only; "Behind the scenes" is a right panel opened and closed with a button (closed by default, remembered); explanation text removed from the page. Checked in headless Chrome. 462 tests pass. Section 5u. |
@@ -1487,6 +1488,33 @@ Before the fixes: 491 passed, 1 skipped.
 - **Reproduced:** after storing a hidden attack note and then deleting a second wrong note, the true note still carried `[CONFLICT]` with two IDs the user could never see.
 - **The fix:** `_find_conflicts` skips a high-risk new note. `delete_memory` takes the deleted ID out of the notes it was marked against. `search_vault` and `page_context` return only marks whose other note still exists and is not high-risk, which also covers marks written before this fix.
 - **Tests:** 3 new in `tests/test_conflicts.py`. Full suite: 544 passed, 1 skipped.
+
+### 5w.6 The graph looped when the context was empty but the message was too big
+
+- **What was wrong:** `_route_from_token_monitor` (`harness/graph.py`) sent the graph to compaction whenever the count was over the threshold, even with no chunk left to page out. The compactor then did nothing and the graph went round again.
+- **Reproduced:** no chunks and a 1,200-token message on a 1,024-token window ended in `GraphRecursionError`. AMP Chat was not affected (`ChatSession.ask` refuses such a message first); a script using the graph directly was.
+- **The fix:** compaction is chosen only when there is a chunk to compact.
+- **Tests:** 1 new in `tests/test_graph_rlm_node.py`. Full suite: 545 passed, 1 skipped.
+
+### 5w.7 Docs that did not match the code
+
+- `README.md` began with a stray code-fence line, so the title, the summary and the diagram showed as one code block on GitHub. Removed.
+- The tool count said "six" (README, `mcp_client.py`) and "five" (`graph.py`). The server has eight; all three now say so.
+- The README said the chat app's "memory audit" sends the admin token. Nothing runs that node (see 5w.8); the line now says only the harness holds the token.
+- A complete Tree-sitter parse was described as "Partial parse (tree-sitter)" in a code memory's summary. Fixed in `_summary` (`code_parser.py`).
+- The README sandbox section was rewritten with 5w.1.
+
+### 5w.8 Review findings not fixed yet
+
+Found and reproduced in the same review, still open (2026-11-14):
+
+- **Claude Code page-out can store a text memory twice** when a later step of the same chunk fails for another reason (the memory server stops between the text and a code file), and for a long turn split into parts. Progress is saved per chunk, not per memory. The README's "never stored twice" holds only for runs that do not fail.
+- **Text after a `User:` line is treated as the user's own words** by the RLM summarizer (`split_turns`), even inside an assistant's reply, so a quoted page can end up as `User said: "..."`.
+- **The risk model fails open:** when Ollama does not answer, memories are stored with the word-rule score only for 60 s and are not scored again later (read from the code, not run).
+- **The signature does not cover the timestamp:** a signed memory still verifies after its time is changed.
+- **Layer 4 ignores words shorter than 4 letters:** a call built only from short planted words ("api key ssh key db pwd") is allowed.
+- **Dead code:** `memory_audit_node` and `audit_requested` have no edge leading to them. Every compaction, and every `/api/state` call, decrypts the whole vault to show one memory; `page_context` runs a second time per turn only for display.
+- **README:** still has the four-teammate section and `graph.py` has old `END TODO [Teammate]` comments.
 
 ## 6. Decision log
 

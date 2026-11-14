@@ -1,4 +1,3 @@
-```markdown
 # Agentic Memory Pager (AMP) 🧠⚡
 > **A Virtual Memory Paging & Long-Term Context Server for AI Agents**
 
@@ -113,7 +112,7 @@ Modern AI coding agents (Claude Code, Cursor, Aider) suffer from **Context Rot**
 ```text
 agentic-memory-pager/
 ├── server/                     # The memory server (MCP) and the sandbox
-│   ├── amp_memory_server.py    # six MCP tools over ChromaDB, with server-side guards
+│   ├── amp_memory_server.py    # eight MCP tools over ChromaDB, with server-side guards
 │   ├── session_crypto.py       # per-session encryption of stored memories
 │   ├── backfill.py             # encrypt / re-score / re-sign memories already in the vault
 │   ├── sandbox.py              # run_memory_code's checks and limits
@@ -272,7 +271,7 @@ Over MCP, the chat app is not the only client. Anything that can reach the serve
 | Secret | Env variable | File | Used for |
 |---|---|---|---|
 | Signing key | `AMP_SIGNING_KEY` | `storage/.amp_signing_key` | Sealing every memory (HMAC-SHA256). The app and the server read the same key, so the server can check and re-sign seals. |
-| Admin token | `AMP_ADMIN_TOKEN` | `storage/.amp_admin_token` | `delete_memory` and `list_all_memories`. The chat app's memory audit sends it; the chat model never can. |
+| Admin token | `AMP_ADMIN_TOKEN` | `storage/.amp_admin_token` | `delete_memory` and `list_all_memories`. Only the harness holds it; the chat model never can. |
 | Session keys | (`AMP_SESSION_KEYS_FILE` moves the file) | `storage/.amp_session_keys` | One key per chat session, kept by the client. The server never stores them. |
 
 All three files are in `.gitignore`. Changing the signing key makes existing memories unverified (READ_ONLY) until they are signed again.

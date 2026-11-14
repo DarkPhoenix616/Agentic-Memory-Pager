@@ -444,7 +444,7 @@ def _summary(file_path: str, language: str, out: _Extracted, strategy: str, tota
         f"{language} file {file_path}: {counts['class']} classes, {counts['function']} functions, "
         f"{counts['method']} methods, {counts['variable']} variables, {len(out.imports)} imports."
     )
-    if strategy != "full":
+    if strategy not in ("full", "tree-sitter"):      # both are complete parses
         parts.append(f"Partial parse ({strategy}).")
     if total_symbols > len(out.symbols):
         parts.append(f"Only the first {len(out.symbols)} of {total_symbols} symbols are kept.")
