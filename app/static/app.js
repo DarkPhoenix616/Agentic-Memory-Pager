@@ -1,6 +1,6 @@
 // AMP Chat front end: plain JavaScript, no build step, no external libraries.
 // Talks to app/server.py: GET /api/state, POST /api/chat (streamed), /api/settings, /api/new,
-// GET /api/sessions and POST /api/open (the chats that can be reopened).
+// GET /api/sessions and POST /api/open (the chats that can be reopened), /api/delete.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
@@ -250,6 +250,7 @@ function setComposer() {
   $("send").disabled = busy || !ready;
   $("input").disabled = !ready;
   $("new-chat").disabled = busy;
+  $("new-chat-rail").disabled = busy;
   document.querySelectorAll("#chats button").forEach((b) => { b.disabled = busy || b.classList.contains("current"); });
 }
 
@@ -268,6 +269,8 @@ function when(iso) {
 }
 
 function chatNode(chat) {
+  const row = document.createElement("div");
+  row.className = "chat-row";
   const node = document.createElement("button");
   node.type = "button";
   node.className = `chat-item${chat.current ? " current" : ""}`;
@@ -276,7 +279,60 @@ function chatNode(chat) {
   node.title = chat.last_time ? `${title} · ${when(chat.last_time)}` : title;
   node.disabled = busy || chat.current;
   node.addEventListener("click", () => openChat(chat.session_id));
-  return node;
+  const more = document.createElement("button");
+  more.type = "button";
+  more.className = "icon-btn chat-more";
+  more.title = "More";
+  more.setAttribute("aria-label", `More options for ${title}`);
+  more.setAttribute("aria-haspopup", "menu");
+  more.setAttribute("aria-expanded", "false");
+  more.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg>';
+  more.disabled = busy;
+  more.addEventListener("click", (event) => {
+    event.stopPropagation();                 // or the click would close the menu again
+    const same = menuFor && menuFor.button === more;
+    closeMenu();
+    if (!same) openMenu(more, chat.session_id, title);
+  });
+  row.append(node, more);
+  return row;
+}
+
+// The three-dots menu of a chat. It sits outside the list, which would cut it off.
+let menuFor = null;
+function openMenu(button, sessionId, title) {
+  menuFor = { button, sessionId, title };
+  const menu = $("chat-menu");
+  menu.hidden = false;
+  const at = button.getBoundingClientRect();
+  const below = at.bottom + 4;
+  const fits = below + menu.offsetHeight < window.innerHeight;
+  menu.style.top = `${fits ? below : at.top - menu.offsetHeight - 4}px`;
+  menu.style.left = `${Math.max(8, Math.min(at.left, window.innerWidth - menu.offsetWidth - 8))}px`;
+  button.setAttribute("aria-expanded", "true");
+  $("menu-delete").focus();
+}
+function closeMenu() {
+  if (!menuFor) return;
+  menuFor.button.setAttribute("aria-expanded", "false");
+  $("chat-menu").hidden = true;
+  menuFor = null;
+}
+
+let deleting = null;
+function askDelete() {
+  if (!menuFor) return;
+  deleting = menuFor;
+  closeMenu();
+  $("delete-name").textContent = deleting.title;
+  $("delete-dialog").returnValue = "";         // Escape keeps the old value
+  $("delete-dialog").showModal();
+}
+
+async function deleteChat(sessionId) {
+  await leave("/api/delete", { session_id: sessionId }, "Deleting…");
+  await refresh();              // after a failed delete of the open chat, a new chat may be open
+  $("input").focus();
 }
 
 async function loadChats() {
@@ -312,6 +368,7 @@ async function leave(path, body, message) {
 }
 
 function openChat(sessionId) {
+  if (smallScreen.matches) setSidebar(false);      // there the sidebar covers the chat
   return leave("/api/open", { session_id: sessionId }, "Opening…");
 }
 
@@ -412,9 +469,44 @@ $("input").addEventListener("keydown", (event) => {
 });
 $("input").addEventListener("input", autoSize);
 
-$("new-chat").addEventListener("click", () => leave("/api/new", {}, "Saving…"));
+function newChat() {
+  if (smallScreen.matches) setSidebar(false);
+  leave("/api/new", {}, "Saving…");
+}
+$("new-chat").addEventListener("click", newChat);
+$("new-chat-rail").addEventListener("click", newChat);
 
-// Behind the scenes: a side panel that opens and closes (the choice is remembered in this browser)
+// The chats sidebar opens and closes. On a wide screen it closes to a thin rail (logo and
+// New chat) and the choice is remembered in this browser; on a small screen it covers the
+// chat, so it always starts closed, and the button in the chat header opens it.
+const SIDEBAR_KEY = "amp-sidebar-open";
+const smallScreen = window.matchMedia("(max-width: 900px)");
+function setSidebar(open) {
+  $("app").classList.toggle("sidebar-closed", !open);
+}
+function chooseSidebar(open) {
+  setSidebar(open);
+  const opener = smallScreen.matches ? "open-sidebar-small" : "open-sidebar";
+  $(open ? "close-sidebar" : opener).focus();
+  if (smallScreen.matches) return;
+  try { localStorage.setItem(SIDEBAR_KEY, open ? "1" : "0"); } catch (err) { /* storage blocked: fine */ }
+}
+function restoreSidebar() {
+  let open = true;
+  try { open = localStorage.getItem(SIDEBAR_KEY) !== "0"; } catch (err) { /* storage blocked: start open */ }
+  setSidebar(open && !smallScreen.matches);
+}
+$("open-sidebar").addEventListener("click", () => chooseSidebar(true));
+$("open-sidebar-small").addEventListener("click", () => chooseSidebar(true));
+$("close-sidebar").addEventListener("click", () => chooseSidebar(false));
+$("backdrop").addEventListener("click", () => chooseSidebar(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && smallScreen.matches && !$("app").classList.contains("sidebar-closed")) chooseSidebar(false);
+});
+smallScreen.addEventListener("change", restoreSidebar);
+restoreSidebar();
+
+// Memory Monitor: a side panel that opens and closes (the choice is remembered in this browser)
 const PANEL_KEY = "amp-panel-open";
 function setPanel(open) {
   $("app").classList.toggle("panel-closed", !open);
@@ -427,6 +519,23 @@ $("close-panel").addEventListener("click", () => setPanel(false));
 let panelOpen = false;
 try { panelOpen = localStorage.getItem(PANEL_KEY) === "1"; } catch (err) { /* storage blocked: start closed */ }
 setPanel(panelOpen);
+
+$("menu-delete").addEventListener("click", (event) => { event.stopPropagation(); askDelete(); });
+document.addEventListener("click", closeMenu);
+document.addEventListener("scroll", closeMenu, true);
+window.addEventListener("resize", closeMenu);
+document.addEventListener("keydown", (event) => {
+  if (!menuFor || (event.key !== "Escape" && event.key !== "Tab")) return;
+  event.stopImmediatePropagation();            // Escape closes the menu only, not the sidebar behind it
+  const { button } = menuFor;
+  closeMenu();
+  button.focus();
+}, true);
+$("delete-dialog").addEventListener("close", () => {
+  const chat = deleting;
+  deleting = null;
+  if (chat && $("delete-dialog").returnValue === "delete") deleteChat(chat.sessionId);
+});
 
 let settingsTimer = null;
 function saveSettings() {

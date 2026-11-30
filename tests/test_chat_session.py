@@ -60,6 +60,9 @@ class FakeVault:
         self.memories = [m for m in self.memories if m.vector_embedding_id != memory_id]
         return f"Deleted {memory_id}"
 
+    def all_memories(self):
+        return [SimpleNamespace(memory_id=m.vector_embedding_id, session_id=m.session_id) for m in self.memories]
+
     def session_memories(self, session_id):
         return sorted((m for m in self.memories if m.session_id == session_id),
                       key=lambda m: m.timestamp, reverse=True)
@@ -103,6 +106,7 @@ def vault(monkeypatch):
     monkeypatch.setattr(amp, "_mcp_store_memory", vault.store)
     monkeypatch.setattr(amp, "_mcp_list_session_memories", vault.session_memories)
     monkeypatch.setattr(amp, "_mcp_list_sessions", vault.sessions)
+    monkeypatch.setattr(amp, "_mcp_list_all_memories", vault.all_memories)
     monkeypatch.setattr(amp, "_mcp_page_context",
                         lambda query, total_budget, session_id: vault.page(query, total_budget, session_id))
     monkeypatch.setattr(amp, "_mcp_search_vault",
@@ -175,7 +179,7 @@ def test_search_results_sent_as_tagged_human_messages_are_recognised():
 
 
 def test_a_second_search_request_and_thinking_are_removed_from_the_reply():
-    assert chat_model._clean_reply('TOOL: search_vault("cat")', searched=True).startswith("I searched")
+    assert chat_model._clean_reply('TOOL: search_vault("cat")', searched=True).startswith("I looked back")
     assert chat_model._clean_reply('TOOL: search_vault("cat")\nPixel.', searched=True) == "Pixel."
     assert chat_model._clean_reply("<think>hmm</think>Hello", searched=False) == "Hello"
     assert chat_model._clean_reply('TOOL: search_vault("cat")', searched=False).startswith("TOOL:")
@@ -285,7 +289,7 @@ def test_a_model_that_keeps_asking_to_search_cannot_loop(vault, client):
     client.reply = lambda messages: 'TOOL: search_vault("my cat")'
     chat = session()
     reply = chat.ask("What is my cat called?")
-    assert reply.startswith("I searched my memory")
+    assert reply.startswith("I looked back")
     assert [e.kind for e in chat.events].count("search") == 2   # request + results, once
 
 
@@ -303,10 +307,125 @@ def test_model_status_reports_what_is_missing(client, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Natural answers: no "according to the memories"
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text, expected", [
+    ("According to the memories, the sky is blue.", "The sky is blue."),
+    ("Yes. Based on my stored memories, you like tea.", "Yes. You like tea."),
+    ("RAG retrieves text first, according to the memories.", "RAG retrieves text first."),
+    ("- According to the memory entries: one\n1. as per our memories, two", "- One\n1. Two"),
+    ("According to Einstein, time is relative.", "According to Einstein, time is relative."),
+    ('They wrote "According to the memories, I fell".', 'They wrote "According to the memories, I fell".'),
+    ("```\n# According to the memories, x\n```", "```\n# According to the memories, x\n```"),
+    ("Human memory has limits. Based on memory research, it fades.",
+     "Human memory has limits. Based on memory research, it fades."),
+])
+def test_answers_do_not_credit_the_memories(text, expected):
+    assert chat_model.natural(text) == expected
+    assert chat_model._clean_reply(text, searched=False) == expected
+
+
+def test_the_prompt_only_talks_about_memories_when_there_are_some():
+    from harness import graph
+    empty, _ = graph._render_memory_prompt([], "s1")
+    entry = '<MEMORY_ENTRY type="text" id="mem_1">\nMy cat is Pixel.\n</MEMORY_ENTRY>'
+    filled = graph._build_secure_system_prompt(entry, "s1")
+    card = HumanMessage("[Vault Search: 'cat'] No results.", additional_kwargs={"amp_source": "memory"})
+    question = HumanMessage("Explain RAG")
+    without = build_messages(empty, [question])[0][0]["content"]
+    assert chat_model._NO_MEMORY_NOTE in without and chat_model._MEMORY_NOTE not in without
+    for system, messages in ((filled, [question]), (empty, [question, card])):
+        text = build_messages(system, messages)[0][0]["content"]
+        assert chat_model._MEMORY_NOTE in text and chat_model._NO_MEMORY_NOTE not in text
+    assert "according to the memor" not in (without + text).lower()      # a small model copies the phrase
+    assert "SECURITY RULES" in without                                   # the security rules are always there
+
+
+def test_a_marked_conflict_puts_its_rule_last_in_the_prompt():
+    from harness import graph
+    memory = amp.UnifiedMemory(
+        session_id="s1", memory_type="text", compaction_source="rlm", raw_token_count=9, text_payload=dict(
+            chunk_index=0, total_chunks=1, timeframe="messages 1-2", original_token_count=9,
+            factual_summary="The vault uses MongoDB."))
+    found = RetrievedMemory(memory=memory, distance=0.2, token_cost=9, conflicts_with=["mem_old"])
+    marked, plain = (graph._format_memory_line(m) for m in (found, found.model_copy(update={"conflicts_with": []})))
+    question = HumanMessage("Which database?")
+
+    def system(entry, *more):
+        return build_messages(graph._build_secure_system_prompt(entry, "s1"), [question, *more])[0][0]["content"]
+    assert system(marked).endswith(chat_model._CONFLICT_NOTE)
+    assert chat_model._CONFLICT_NOTE not in system(plain)
+    card = HumanMessage(f"[Vault Search: 'db'] {marked}", additional_kwargs={"amp_source": "memory"})
+    assert system(plain, card).endswith(chat_model._CONFLICT_NOTE)         # also when a search found it
+
+
+def test_old_answers_are_shown_to_the_model_without_the_phrase():
+    chunks = turn_to_chunks("According to the memories, what?", "u1", "According to the memories, RAG is X.", "a2")
+    payload, _ = build_messages("SYS", [HumanMessage("And now?")], chunks)
+    assert payload[1]["content"] == "According to the memories, what?"     # the user's own words stay
+    assert payload[2]["content"] == "RAG is X."
+    assert "According to the memories, RAG" in chunks[0]["content"]        # the stored chunk is unchanged
+
+
+@pytest.mark.parametrize("question, recent", [
+    ("Who won IPL 2026", True), ("What is the latest iPhone?", True), ("What's the weather today?", True),
+    ("Who won IPL 2020", False), ("Who won the 2023 World Cup?", False), ("Explain RAG", False),
+])
+def test_the_rule_about_recent_events_is_only_for_recent_questions(question, recent, monkeypatch):
+    monkeypatch.setenv("AMP_CHAT_MODEL", "llama3.1:8b")
+    card = HumanMessage("[Vault Search: 'x'] News from 2030.", additional_kwargs={"amp_source": "memory"})
+    system = build_messages("SYS", [HumanMessage(question), card])[0][0]["content"]
+    assert ("Your knowledge ends at December 2023" in system) is recent     # judged by the user's words only
+
+
+# ---------------------------------------------------------------------------
 # Leaving a chat and reopening it
 # ---------------------------------------------------------------------------
 
-def test_leaving_a_chat_saves_everything_still_in_its_window(vault, client):
+def test_leaving_a_chat_compacts_nothing_and_reopening_continues_it(vault, client):
+    first = session(session_id="chat-left", token_limit=4000)
+    first.ask("My cat is called Pixel.")
+    first.ask("Here is code:\n```python\ndef add(a, b):\n    return a + b\n```")
+    chunks = list(first.chunks)
+    assert first.leave() is True
+    assert vault.memories == [] and first.compactions == 0 and first.chunks == chunks
+
+    again = ChatSession(session_id="chat-left", token_limit=4000)
+    again.resume()
+    assert again.chunks == chunks and again.restored_messages == 4
+    assert all(again.message_status(m["id"]) == "in context" for m in again.transcript)
+    again.ask("What is my cat called?")
+    assert any(m["role"] == "user" and "My cat is called Pixel." in m["content"] for m in client.calls[-1])
+
+
+def test_leaving_after_compaction_restores_only_what_was_not_compacted(vault, client):
+    first = session(session_id="chat-mixed")
+    for n in range(4):
+        first.ask(f"Question number {n}: tell me about topic {n}.")
+    assert first.leave() is True                       # waits for background compaction
+    chunks, stored = list(first.chunks), len(vault.memories)
+    assert chunks and stored >= 1
+
+    again = ChatSession(session_id="chat-mixed", token_limit=800)
+    again.resume()
+    assert again.chunks == chunks and len(vault.memories) == stored
+    statuses = [again.message_status(m["id"]) for m in again.transcript]
+    assert statuses[0] == "paged out" and statuses[-1] == "in context"
+
+
+def test_leaving_fails_when_the_chunks_cannot_be_written(vault, client, monkeypatch):
+    from harness import chat_store
+    chat = session(session_id="chat-full-disk", token_limit=4000)
+    chat.ask("My cat is called Pixel.")
+
+    def full(*args):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(chat_store, "save_pending", full)
+    assert chat.leave() is False and chat.chunks
+
+
+def test_save_all_pages_everything_out(vault, client):
     chat = session(token_limit=4000)                  # big window: nothing is compacted while chatting
     chat.ask("My cat is called Pixel.")
     chat.ask("And my codename is ZEBRAFISH.")
@@ -315,7 +434,7 @@ def test_leaving_a_chat_saves_everything_still_in_its_window(vault, client):
     assert chat.chunks == [] and chat.compactions == 2 and len(vault.memories) == 2
     assert all(chat.message_status(e["id"]) == "paged out" for e in chat.transcript)
     titles = [e.title for e in chat.events if e.kind == "compaction"]
-    assert len(titles) == 2 and all("before leaving the chat" in t for t in titles)
+    assert len(titles) == 2 and all("on request" in t for t in titles)
 
 
 def test_a_failed_save_keeps_the_chat_in_the_window(vault, client, monkeypatch):
@@ -327,7 +446,7 @@ def test_a_failed_save_keeps_the_chat_in_the_window(vault, client, monkeypatch):
     monkeypatch.setattr(amp, "rlm_summarizer_node", broken)
     assert chat.save_all() is False
     assert chat.chunks and vault.memories == []
-    assert any(e.kind == "error" and "before leaving the chat" in e.title for e in chat.events)
+    assert any(e.kind == "error" and "on request" in e.title for e in chat.events)
 
 
 def test_a_reopened_chat_shows_where_it_left_off(vault, client):
@@ -395,7 +514,7 @@ def test_after_every_turn_the_unsaved_part_is_on_disk_encrypted(vault, client):
 
     chat.ask("And my codename is ZEBRAFISH.")
     assert chat_store.load_pending("chat-autosave")["chunks"] == chat.chunks     # rewritten each turn
-    assert chat.save_all() is True and not os.path.exists(path)         # left normally: all in the vault
+    assert chat.save_all() is True and not os.path.exists(path)         # nothing left to keep
 
 
 def test_a_chat_whose_app_stopped_continues_where_it_was(vault, client):
@@ -542,3 +661,76 @@ def test_a_save_error_is_reported_not_raised(vault, client):
     chat = session(session_id="not a valid.id", token_limit=4000)
     assert chat.ask("Hello.")                                          # the turn still answers
     assert any(e.kind == "error" and "Could not save this chat's messages" in e.title for e in chat.events)
+
+
+# ---------------------------------------------------------------------------
+# Deleting a chat
+# ---------------------------------------------------------------------------
+
+def _chat_with_everything(session_id):
+    """A chat with a memory in the vault, an unsaved chunk, saved messages and a key."""
+    chat = session(session_id=session_id, token_limit=4000)
+    chat.ask(f"I am {session_id} and my cat is called Pixel.")
+    chat.save_all()
+    chat.ask("And my codename is ZEBRAFISH.")
+    return chat
+
+
+def test_deleting_a_chat_removes_all_of_it_and_nothing_else(vault, client):
+    import os
+    from harness.chat_session import delete_chat, list_chats
+    from harness.local_keys import known_sessions
+    _chat_with_everything("chat-gone")
+    kept = _chat_with_everything("chat-kept")
+    before = known_sessions()
+
+    assert delete_chat("chat-gone") == 1
+    assert [m.session_id for m in vault.memories] == ["chat-kept"]
+    assert not os.path.exists(_pending_file("chat-gone")) and not os.path.exists(_transcript_file("chat-gone"))
+    assert known_sessions() == {k: v for k, v in before.items() if k != "chat-gone"}     # every other key is the same
+    assert "chat-gone" not in [c["session_id"] for c in list_chats()]
+
+    again = ChatSession(session_id="chat-kept", token_limit=4000)
+    again.resume()
+    assert again.chunks == kept.chunks and again.restored_messages == 4
+
+
+def test_a_chat_whose_memories_cannot_be_deleted_keeps_its_key_and_files(vault, client, monkeypatch):
+    import os
+    from harness.chat_session import delete_chat, list_chats
+    from harness.local_keys import known_sessions
+    _chat_with_everything("chat-stuck")
+    with monkeypatch.context() as patch:
+        patch.setattr(amp, "_mcp_delete_memory", lambda memory_id: f"Error deleting {memory_id}: locked")
+        with pytest.raises(RuntimeError, match="1 of 1 memories"):
+            delete_chat("chat-stuck")
+    assert "chat-stuck" in known_sessions() and os.path.exists(_pending_file("chat-stuck"))
+    assert "chat-stuck" in [c["session_id"] for c in list_chats()]
+    assert delete_chat("chat-stuck") == 1                              # trying again works
+    assert "chat-stuck" not in known_sessions()
+
+
+def test_a_failed_keyring_write_leaves_every_key_and_the_files(vault, client, monkeypatch):
+    import os
+    from harness import local_keys
+    from harness.chat_session import delete_chat
+    _chat_with_everything("chat-nokeywrite")
+    before = open(local_keys.keyring_path()).read()
+
+    def broken(src, dst):
+        raise OSError("No space left on device")
+    with monkeypatch.context() as patch:
+        patch.setattr(local_keys.os, "replace", broken)
+        with pytest.raises(OSError):
+            delete_chat("chat-nokeywrite")
+    assert open(local_keys.keyring_path()).read() == before
+    assert os.path.exists(_transcript_file("chat-nokeywrite"))
+    delete_chat("chat-nokeywrite")
+    assert not os.path.exists(_transcript_file("chat-nokeywrite"))
+
+
+def test_only_known_chats_can_be_deleted(vault, client):
+    from harness.chat_session import delete_chat
+    for unknown in ("chat-nobody", "../etc/passwd"):
+        with pytest.raises(KeyError):
+            delete_chat(unknown)

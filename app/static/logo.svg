@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="AMP">
+  <!-- Stacked memory pages: the lit one is in the context window, the others are in the vault -->
+  <rect x="1" y="1" width="62" height="62" rx="16" fill="#16242a" stroke="#2c4a4d" stroke-width="2"/>
+  <path d="M12 43 L32 33 L52 43 L32 53 Z" fill="#23595a"/>
+  <path d="M12 33.5 L32 23.5 L52 33.5 L32 43.5 Z" fill="#329084" stroke="#16242a" stroke-width="2.5" stroke-linejoin="round"/>
+  <path d="M12 22 L32 12 L52 22 L32 32 Z" fill="#6ff0d2" stroke="#16242a" stroke-width="2.5" stroke-linejoin="round"/>
+</svg>

@@ -15,11 +15,11 @@ Paging out works like an operating system reclaiming memory:
     direct reclaim      if a new message still pushes the context past the
                         trigger, the graph compacts inside the turn.
 
-Leaving a chat (a new chat, or opening another one) first saves what is still
-in the context window: save_all() pages every chunk out to the vault, so the
-chat can be reopened later. ChatSession(session_id=...).resume() reopens a
-chat: its vault is there again, and the latest memories are shown as where
-the chat left off. Only chats whose key is in the local keyring can be
+Leaving a chat (a new chat, or opening another one) compacts nothing: leave()
+keeps the chunks as they are in an encrypted file, so only a full context
+window ever adds to the vault. ChatSession(session_id=...).resume() reopens a
+chat: its chunks are back in the context window, its old messages are shown
+and its vault is there again. delete_chat() deletes a chat for good. Only chats whose key is in the local keyring can be
 reopened (their memories are encrypted with it); list_chats() lists them.
 
 Saved messages: after every turn the whole message list is also kept, secrets
@@ -30,8 +30,8 @@ memories, so paging works exactly as before.
 
 Auto-save: after every turn and every compaction, save_pending() writes what
 is still only in the context window to an encrypted file (harness/chat_store.py).
-So if the app stops without the chat being left (Ctrl+C, a crash), nothing but
-the turn in progress is lost: resume() puts that part back into the context
+So when the chat is left, or the app stops (Ctrl+C, a crash), nothing but the
+turn in progress is lost: resume() puts that part back into the context
 window. flush() is the last save when the app shuts down.
 
 Between turns it keeps:
@@ -61,7 +61,7 @@ from harness import chat_store
 from harness import graph as amp
 from harness.chat_model import chat_model_name
 from harness.guardrails import _scrub_secrets
-from harness.local_keys import known_sessions
+from harness.local_keys import delete_session_key, known_sessions
 
 DEFAULT_TOKEN_LIMIT = 3072      # small on purpose, so compaction is visible after a few turns
 MAX_TOKEN_LIMIT = 6144          # the chat model runs with an 8,192-token window
@@ -382,20 +382,27 @@ class ChatSession:
         self._record_compaction(turn, evicted, time.monotonic() - started, emit, when=when)
         return True
 
+    def leave(self) -> bool:
+        """Keep this chat's chunks on disk, uncompacted, before another chat is
+        opened. A running background compaction finishes first. True if they
+        are saved; if not, the chat must stay open."""
+        self.wait_for_reclaim()
+        return self.save_pending()
+
     def save_all(self, on_event: Optional[Callable[[Event], None]] = None) -> bool:
-        """Page every chunk still in the context window out to the vault, so
-        nothing is lost when the user leaves this chat. True if all were saved."""
+        """Page every chunk still in the context window out to the vault now,
+        however full it is. The app never does this by itself (see leave()).
+        True if all were saved."""
         self.wait_for_reclaim()
         emit = self._emitter(on_event)
         while self.chunks:
-            if not self._compact_oldest(self.turn, emit, "before leaving the chat"):
+            if not self._compact_oldest(self.turn, emit, "on request"):
                 return False
         return True
 
     def resume(self, limit: int = RESUME_NOTES) -> List[Dict[str, Any]]:
-        """Reopen this chat: keep its latest memories as "where we left off",
-        and bring back what was still in its context window if the app stopped
-        before the chat was left."""
+        """Reopen this chat: bring back what was still in its context window
+        and its old messages, and keep its latest memories as "where we left off"."""
         self.restored = self._restore_pending()
         self.restored_messages = self._restore_transcript()
         memories = amp._mcp_list_session_memories(self.session_id)       # newest first
@@ -637,3 +644,28 @@ def list_chats(current_id: str = "") -> List[Dict[str, Any]]:
                                        saved.get(session_id, "")),
                       "unsaved": session_id in pending, "current": session_id == current_id})
     return sorted(chats, key=lambda chat: chat["last_time"], reverse=True)
+
+
+def delete_chat(session_id: str) -> int:
+    """Delete a chat for good: its memories in the vault, its key and its files.
+    Returns how many memories it had. Raises KeyError for an unknown chat.
+
+    The memories come from the admin list, so hidden high-risk and unreadable
+    ones go too. The key goes only once no memory is left, and the files last,
+    so a chat that could not be deleted stays listed and can be tried again.
+    The caller makes sure nothing is using the chat."""
+    if session_id not in known_sessions():
+        raise KeyError(session_id)
+
+    def stored() -> List[str]:
+        return [m.memory_id for m in amp._mcp_list_all_memories() if m.session_id == session_id]
+
+    ids = stored()
+    for memory_id in ids:
+        amp._mcp_delete_memory(memory_id)
+    left = stored()                             # the tool reports a failure as text: check the vault itself
+    if left:
+        raise RuntimeError(f"{len(left)} of {len(ids)} memories could not be deleted")
+    delete_session_key(session_id)
+    chat_store.delete_files(session_id)
+    return len(ids)

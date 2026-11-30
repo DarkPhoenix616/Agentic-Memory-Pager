@@ -119,6 +119,8 @@ def _write_keyring(path: str, keys: Dict[str, str]) -> None:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(keys, handle, indent=1, sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, path)
     except BaseException:
         if os.path.exists(tmp):
@@ -139,6 +141,22 @@ def session_key(session_id: str, create: bool = True) -> str:
         keys[session_id] = secrets.token_hex(32)
         _write_keyring(path, keys)
         return keys[session_id]
+
+
+def delete_session_key(session_id: str) -> bool:
+    """Remove one session's key; every other key is kept. True if there was one.
+
+    Whatever is still encrypted with it can't be read any more, so this is
+    only for a chat that is being deleted. The new keyring replaces the old
+    one in one step: if writing it fails, the old one is untouched."""
+    path = keyring_path()
+    with _keyring_lock:
+        keys = _read_keyring(path)
+        if session_id not in keys:
+            return False
+        del keys[session_id]
+        _write_keyring(path, keys)
+        return True
 
 
 def known_sessions() -> Dict[str, str]:

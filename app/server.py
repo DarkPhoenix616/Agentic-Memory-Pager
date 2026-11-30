@@ -16,9 +16,11 @@ Serves the web UI (app/static/) and a small JSON API around one ChatSession:
     POST /api/new        start a new chat
     GET  /api/sessions   the chats that can be reopened (their key is in the local keyring)
     POST /api/open       {"session_id": "..."} reopen one of them
+    POST /api/delete     {"session_id": "..."} delete one of them for good
 
-Leaving a chat (new or open) first saves what is still in its context window
-to the vault; if that fails, the app stays on the current chat.
+Leaving a chat (new or open) compacts nothing: what is still in its context
+window is kept in an encrypted file and comes back when the chat is reopened.
+If that file can't be written, the app stays on the current chat.
 
 Auto-save: after every turn the unsaved part of the chat is also kept in an
 encrypted file (harness/chat_store.py). When the app stops (Ctrl+C, SIGTERM),
@@ -60,7 +62,7 @@ from harness.local_keys import ensure_signing_key  # noqa: E402
 from harness.mcp_client import MCP_URL_ENV, MCPError, memory_server, vault_mode  # noqa: E402
 from harness.chat_session import (  # noqa: E402
     DEFAULT_THRESHOLD, DEFAULT_TOKEN_LIMIT, MAX_TOKEN_LIMIT, SHUTDOWN_WAIT, ChatSession, Event, MessageTooLong,
-    list_chats,
+    delete_chat, list_chats,
 )
 from harness.local_keys import known_sessions  # noqa: E402
 
@@ -119,6 +121,9 @@ class ChatApp:
         self._graph = graph
         self.shutdown_wait = shutdown_wait
         self.turn_lock = threading.Lock()
+        # Reading a chat asks for its key, and a missing key is created. So a page that
+        # is polling must not read a chat while it is deleted: its key would come back.
+        self.view_lock = threading.Lock()
         self.session = self._new_session(DEFAULT_TOKEN_LIMIT, DEFAULT_THRESHOLD, True)
 
     def _new_session(self, token_limit: int, threshold: float, background: bool,
@@ -131,12 +136,20 @@ class ChatApp:
         session.background = background
         return session
 
+    def view(self) -> Dict[str, Any]:
+        with self.view_lock:
+            return state_view(self.session)
+
+    def chats(self) -> list:
+        with self.view_lock:
+            return list_chats(self.session.session_id)
+
     def _leave(self) -> ChatSession:
-        """Save what is still in the current chat's context window to the vault."""
+        """Keep what is still in the current chat's context window on disk, as it is."""
         old = self.session
-        if not old.save_all():
-            raise SaveFailed("Could not save this chat to the vault (see Activity), so it stays open. "
-                             "Check that the local model is running and try again.")
+        if not old.leave():
+            raise SaveFailed("Could not save this chat on disk (see Activity), so it stays open. "
+                             "Check the free disk space and try again.")
         return old
 
     def reset(self) -> None:
@@ -154,6 +167,23 @@ class ChatApp:
         session.resume()
         self.session = session
 
+    def delete(self, session_id: str) -> None:
+        """Delete a chat for good. If it is the open one, a new chat takes its place."""
+        if session_id not in known_sessions():
+            raise KeyError(session_id)
+        old = self.session
+        if session_id == old.session_id:
+            old.wait_for_reclaim()               # or it would store a memory after the deletion
+        with self.view_lock:
+            if session_id == old.session_id:
+                self.session = self._new_session(old.token_limit, old.threshold, old.background)
+            try:
+                delete_chat(session_id)
+            except Exception as exc:
+                logger.exception("Could not delete %s", session_id)
+                raise DeleteFailed(f"Could not fully delete this chat ({exc}). If it is still in the list, "
+                                   "try again.") from exc
+
     def shutdown(self) -> bool:
         """When the app stops: let a running answer finish, then keep the chat's
         unsaved part on disk (ChatSession.flush). True if the file is current."""
@@ -167,6 +197,10 @@ class ChatApp:
 
 class SaveFailed(RuntimeError):
     """The current chat could not be saved, so the app did not leave it."""
+
+
+class DeleteFailed(RuntimeError):
+    """A chat, or a part of it, could not be deleted."""
 
 
 def vault_status() -> Dict[str, Any]:
@@ -265,7 +299,7 @@ def create_app(graph: Any = None, shutdown_wait: float = SHUTDOWN_WAIT) -> Starl
 
     async def state(request: Request):
         try:
-            return JSONResponse(await asyncio.to_thread(state_view, chat.session))
+            return JSONResponse(await asyncio.to_thread(chat.view))
         except MCPError as exc:
             return _bad_request(str(exc), 503)
 
@@ -283,7 +317,7 @@ def create_app(graph: Any = None, shutdown_wait: float = SHUTDOWN_WAIT) -> Starl
                 session.background = bool(body["background"])
         except (TypeError, ValueError):
             return _bad_request("token_limit must be a number of tokens and threshold a fraction such as 0.8.")
-        return JSONResponse(await asyncio.to_thread(state_view, session))
+        return JSONResponse(await asyncio.to_thread(chat.view))
 
     async def new_chat(request: Request):
         if (error := _check_post(request)) is not None:
@@ -296,11 +330,11 @@ def create_app(graph: Any = None, shutdown_wait: float = SHUTDOWN_WAIT) -> Starl
             return _bad_request(str(exc), 503)
         finally:
             chat.turn_lock.release()
-        return JSONResponse(await asyncio.to_thread(state_view, chat.session))
+        return JSONResponse(await asyncio.to_thread(chat.view))
 
     async def sessions(request: Request):
         try:
-            chats = await asyncio.to_thread(list_chats, chat.session.session_id)
+            chats = await asyncio.to_thread(chat.chats)
         except MCPError as exc:
             return _bad_request(str(exc), 503)
         return JSONResponse({"chats": chats})
@@ -321,7 +355,25 @@ def create_app(graph: Any = None, shutdown_wait: float = SHUTDOWN_WAIT) -> Starl
             return _bad_request(str(exc), 503)
         finally:
             chat.turn_lock.release()
-        return JSONResponse(await asyncio.to_thread(state_view, chat.session))
+        return JSONResponse(await asyncio.to_thread(chat.view))
+
+    async def delete(request: Request):
+        if (error := _check_post(request)) is not None:
+            return error
+        session_id = str((await _json_body(request)).get("session_id", ""))
+        if not SESSION_ID_RE.match(session_id):
+            return _bad_request("That is not a chat ID.")
+        if not chat.turn_lock.acquire(blocking=False):
+            return _bad_request("Wait for the current answer to finish.", 409)
+        try:
+            await asyncio.to_thread(chat.delete, session_id)
+        except KeyError:
+            return _bad_request("No such chat on this computer.", 404)
+        except DeleteFailed as exc:
+            return _bad_request(str(exc), 503)
+        finally:
+            chat.turn_lock.release()
+        return JSONResponse(await asyncio.to_thread(chat.view))
 
     async def send(request: Request):
         if (error := _check_post(request)) is not None:
@@ -371,6 +423,7 @@ def create_app(graph: Any = None, shutdown_wait: float = SHUTDOWN_WAIT) -> Starl
         Route("/api/new", new_chat, methods=["POST"]),
         Route("/api/sessions", sessions),
         Route("/api/open", open_chat, methods=["POST"]),
+        Route("/api/delete", delete, methods=["POST"]),
         Route("/api/chat", send, methods=["POST"]),
         Mount("/static", StaticFiles(directory=STATIC_DIR), name="static"),
     ]

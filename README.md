@@ -182,7 +182,7 @@ Checked on 2026-11-13 from a fresh clone and a fresh virtual environment (Python
 
 ## 💬 AMP Chat: run the whole system as a local chatbot
 
-AMP Chat is a web app on top of the LangGraph harness. You chat with a local model. Your chats are listed on the left; the **📊 Behind the scenes** button opens a side panel on the right (closed by default, closed again with ✕) that shows the memory pager at work:
+AMP Chat is a web app on top of the LangGraph harness. You chat with a local model. Your chats are listed on the left; the **Memory Monitor** button opens a side panel on the right (closed by default, closed again with ✕) that shows the memory pager at work:
 
 - **Token meter:** how full the context window is, with a line at the 80% trigger.
 - **Compactions:** each one is shown as it happens. Code blocks go to the **AST compactor**, and question-and-answer exchanges go to the **RLM summarizer**. The result is stored in the ChromaDB vault.
@@ -202,18 +202,19 @@ Paging works like an operating system reclaiming memory:
 - **Direct reclaim:** if a new message still pushes the window past 80%, the graph compacts inside the turn.
 - **Working set:** the latest exchange is never paged out in the background.
 
-**Your chats.** When you leave a chat (*New chat*, or opening another one), whatever is still in its context window is saved to the vault first, so nothing you said is lost. If that fails, for example because the model is not running, you stay in the chat.
+**Your chats.** Leaving a chat (*New chat*, or opening another one) compacts nothing. Whatever is still in its context window is kept as it is in an encrypted file, and is back in the context window when you reopen the chat. Only compaction adds memories to the vault, when the window passes its trigger. If the file can't be written, you stay in the chat.
 - The sidebar on the left lists your chats, newest first, by name only: the start of your first message (hover for the date).
 - Click one to reopen it. Its old messages are shown again, like in ChatGPT or Claude, greyed where they were paged out to the vault. *What the model remembers* (its latest memories) is one click away.
-- **The old messages are for display only.** The model sees its context window and the memories paged in for each question, exactly as before reopening, so paging still does the work.
-- **Saved messages:** `storage/chats/<chat id>.transcript`, rewritten after every answer, encrypted with the chat's key (AES-256-GCM, owner-only). Secrets are scrubbed first, the same way as in the vault, so a pasted API key is kept as `[REDACTED_SECRET]`. The file stays when you leave the chat.
+- **The old messages are for display only.** The model sees its context window, which is restored, and the memories paged in for each question, exactly as before you left, so paging still does the work.
+- **Deleting a chat:** ⋯ next to its name, then *Delete*. After you confirm, its memories in the vault, its encryption key, its messages and its saved context window are all deleted. This can't be undone. The audit log still lists the deleted memory IDs, without their content.
+- **Saved messages:** `storage/chats/<chat id>.transcript`, rewritten after every answer, encrypted with the chat's key (AES-256-GCM, owner-only). Secrets are scrubbed first, the same way as in the vault, so a pasted API key is kept as `[REDACTED_SECRET]`. The file stays until you delete the chat.
 - Only chats whose key is in this computer's keyring are listed, since their memories are encrypted with it.
 
 **Auto-save.** After every answer and every compaction, what is still only in the context window is also written to `storage/chats/<chat id>.pending`, encrypted with the chat's own key (AES-256-GCM, owner-only file, about 0.2 ms per save, no model needed).
 - **Ctrl+C or SIGTERM:** the app waits for a running answer or background compaction (up to 20 s each), saves one last time and prints that the chat is kept.
 - **A crash or `kill -9`:** only the turn in progress is lost; every finished turn is already on disk.
 - **Reopening such a chat** puts its unsaved part back into the context window, so it continues exactly where it stopped. Nothing is lost.
-- **Leaving the chat normally** pages everything out to the vault and removes the file.
+- **Leaving the chat** keeps this file too, so switching chats never compacts anything. It is removed once everything in it has been paged out, or when you delete the chat.
 
 ```bash
 ollama pull llama3.1:8b              # the chat model and the summarizer share it
@@ -228,9 +229,10 @@ It is plain HTML, CSS and JavaScript (`app/static/`), with no build step and no 
 | `POST /api/chat` | Send a message. The reply is a stream of the behind-the-scenes steps as they happen, then the answer. |
 | `GET /api/state` | The chat, context meter, activity and vault. |
 | `POST /api/settings` | Change the context window, the trigger and background compaction. |
-| `POST /api/new` | Save the current chat to the vault and start a new one. |
+| `POST /api/new` | Keep the current chat on disk and start a new one. |
 | `GET /api/sessions` | The chats that can be reopened (their key is in the local keyring). |
-| `POST /api/open` | Save the current chat, then reopen another one: `{"session_id": "..."}`. |
+| `POST /api/open` | Keep the current chat on disk, then reopen another one: `{"session_id": "..."}`. |
+| `POST /api/delete` | Delete a chat for good: `{"session_id": "..."}`. |
 
 The server only listens on `127.0.0.1` and only accepts same-origin JSON, so other websites cannot use it.
 

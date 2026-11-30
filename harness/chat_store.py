@@ -2,9 +2,10 @@
 harness/chat_store.py - the unsaved part of each chat, kept on disk
 ===================================================================
 A chat's context window lives in memory until it is paged out to the vault.
-If the app stops (Ctrl+C, a closed terminal, a crash, a power cut) before the
-chat is left, that part would be lost. So after every turn and every
-compaction, ChatSession writes what is still only in its context window here:
+When another chat is opened, or the app stops (Ctrl+C, a closed terminal, a
+crash, a power cut), that part would be lost. So after every turn, after every
+compaction and when the chat is left, ChatSession writes what is still only in
+its context window here:
 
     storage/chats/<session_id>.pending      (AMP_CHATS_DIR overrides the folder)
 
@@ -12,16 +13,17 @@ Each file is encrypted with the chat's own session key (AES-256-GCM, the same
 scheme as the vault, server/session_crypto.py), so it is as private as the
 chat's memories. Files are written atomically and are owner-only (0600).
 
-When the chat is left normally, everything is paged out to the vault and the
-file is removed. When the chat is reopened, its file is read back into the
-context window, so it continues exactly where it stopped.
+When the chat is reopened, its file is read back into the context window, so
+it continues exactly where it stopped. Leaving a chat compacts nothing: only
+a full context window does. The file is removed once everything in it has
+been paged out, or when the chat is deleted.
 
 A second file keeps the chat's messages for display, like the history of
 ChatGPT or Claude (secrets scrubbed, same key, same protection):
 
     storage/chats/<session_id>.transcript
 
-It stays after the chat is left; reopening the chat shows the old messages
+It stays until the chat is deleted; reopening the chat shows the old messages
 again. It is never given to the model: the model sees its context window and
 the memories paged in from the vault, as before.
 
@@ -134,6 +136,16 @@ def clear_pending(session_id: str) -> None:
             os.unlink(_path(session_id))
         except FileNotFoundError:
             pass
+
+
+def delete_files(session_id: str) -> None:
+    """Remove both of a deleted chat's files (a missing one is fine)."""
+    with _lock:
+        for suffix in (SUFFIX, TRANSCRIPT_SUFFIX):
+            try:
+                os.unlink(_path(session_id, suffix))
+            except FileNotFoundError:
+                pass
 
 
 def pending_sessions(suffix: str = SUFFIX) -> Dict[str, str]:

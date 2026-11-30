@@ -171,26 +171,26 @@ def test_new_chat_starts_empty_with_the_same_settings(web):
 
 
 # ---------------------------------------------------------------------------
-# Old chats: saved when left, listed, reopened
+# Old chats: kept when left, listed, reopened, deleted
 # ---------------------------------------------------------------------------
 
-def test_a_chat_is_saved_when_left_and_can_be_reopened(web):
-    from harness.local_keys import session_key
+def test_a_chat_is_kept_when_left_and_continues_when_reopened(web, vault):
     chat(web, "My cat is called Pixel.")
-    old_id = web.get("/api/state").json()["session_id"]
-    session_key(old_id)                                   # (the fake vault does not make keys itself)
+    before = web.get("/api/state").json()
+    old_id = before["session_id"]
     state = web.post("/api/new", json={}).json()
     assert state["session_id"] != old_id
 
     chats = web.get("/api/sessions").json()["chats"]
     saved = next(c for c in chats if c["session_id"] == old_id)
-    assert saved["memories"] == 1 and not saved["current"] and "Pixel" in saved["title"]
+    assert saved["memories"] == 0 and saved["unsaved"] and not saved["current"] and "Pixel" in saved["title"]
+    assert vault.memories == []                           # switching chats compacts nothing
 
     state = web.post("/api/open", json={"session_id": old_id}).json()
     assert state["session_id"] == old_id and state["restored_messages"] == 2
     assert [m["content"] for m in state["transcript"]][0] == "My cat is called Pixel."
-    assert all(m["status"] == "paged out" for m in state["transcript"])
-    assert state["resumed"] and "Pixel" in state["resumed"][0]["text"]
+    assert all(m["status"] == "in context" for m in state["transcript"])
+    assert state["context"]["tokens"] == before["context"]["tokens"] > 0 and vault.memories == []
     assert next(c for c in web.get("/api/sessions").json()["chats"] if c["session_id"] == old_id)["current"]
 
 
@@ -204,23 +204,78 @@ def test_no_switching_during_an_answer(web):
     assert web.amp.turn_lock.acquire()
     try:
         assert web.post("/api/open", json={"session_id": "chat-a"}).status_code == 409
+        assert web.post("/api/delete", json={"session_id": "chat-a"}).status_code == 409
         assert web.post("/api/new", json={}).status_code == 409
     finally:
         web.amp.turn_lock.release()
 
 
 def test_a_chat_that_cannot_be_saved_stays_open(web, monkeypatch):
-    from harness import graph as amp
+    from harness import chat_store
     chat(web, "My cat is called Pixel.")
     before = web.get("/api/state").json()
 
-    def broken(state):
-        raise ConnectionError("Ollama is not running")
-    monkeypatch.setattr(amp, "rlm_summarizer_node", broken)
+    def broken(*args):
+        raise OSError("No space left on device")
+    monkeypatch.setattr(chat_store, "save_pending", broken)
     response = web.post("/api/new", json={})
     assert response.status_code == 503 and "stays open" in response.json()["error"]
     after = web.get("/api/state").json()
     assert after["session_id"] == before["session_id"] and after["context"]["chunks"] == before["context"]["chunks"]
+
+
+def _listed(web):
+    return [c["session_id"] for c in web.get("/api/sessions").json()["chats"]]
+
+
+def test_deleting_another_chat_leaves_the_open_one_alone(web):
+    chat(web, "My cat is called Pixel.")
+    old_id = web.get("/api/state").json()["session_id"]
+    web.post("/api/new", json={})
+    chat(web, "My dog is called Bruno.")
+    before = web.get("/api/state").json()
+    state = web.post("/api/delete", json={"session_id": old_id}).json()
+    assert state["session_id"] == before["session_id"] and state["transcript"] == before["transcript"]
+    assert state["context"] == before["context"]
+    assert old_id not in _listed(web) and before["session_id"] in _listed(web)
+    assert web.post("/api/open", json={"session_id": old_id}).status_code == 404
+
+
+def test_deleting_the_open_chat_starts_a_new_one_and_saves_nothing(web, vault):
+    import os
+    from harness.local_keys import known_sessions
+    web.post("/api/settings", json={"token_limit": 2048})
+    chat(web, "My cat is called Pixel.")
+    old_id = web.get("/api/state").json()["session_id"]
+    state = web.post("/api/delete", json={"session_id": old_id}).json()
+    assert state["session_id"] != old_id and state["transcript"] == []
+    assert state["settings"]["token_limit"] == 2048
+    web.get("/api/state")
+    assert old_id not in _listed(web) and old_id not in known_sessions()     # reading the app does not bring it back
+    assert vault.memories == [] and not os.path.exists(_pending_file(old_id))
+
+
+def test_a_failed_delete_is_reported_and_the_chat_stays_listed(web, monkeypatch):
+    from harness import graph as amp
+    from harness.mcp_client import MCPError
+    chat(web, "My cat is called Pixel.")
+    old_id = web.get("/api/state").json()["session_id"]
+
+    def down():
+        raise MCPError("the memory server is not running")
+    with monkeypatch.context() as patch:
+        patch.setattr(amp, "_mcp_list_all_memories", down)
+        response = web.post("/api/delete", json={"session_id": old_id})
+    assert response.status_code == 503 and "try again" in response.json()["error"]
+    assert old_id in _listed(web) and not web.amp.turn_lock.locked()
+    assert web.post("/api/open", json={"session_id": old_id}).json()["context"]["chunks"] == 1    # nothing was lost
+
+
+def test_only_known_chats_can_be_deleted_and_only_from_this_page(web):
+    assert web.post("/api/delete", json={"session_id": "chat-nobody"}).status_code == 404
+    assert web.post("/api/delete", json={"session_id": "../etc/passwd"}).status_code == 400
+    assert web.post("/api/delete", json={"session_id": "x"},
+                    headers={"origin": "https://evil.example"}).status_code == 403
 
 
 def _pending_file(session_id):
